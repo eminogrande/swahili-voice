@@ -1,0 +1,46 @@
+// Swahili Live — minimal shell service worker (issue #4).
+// Caches the static shell only. Never intercepts /mint, /stt or /tts.
+const CACHE = 'swahili-live-shell-v1';
+const SHELL = [
+  '/',
+  '/index.html',
+  '/app.js',
+  '/style.css',
+  '/pcm-worklet.js',
+  '/manifest.webmanifest',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/icons/icon-512-maskable.png',
+  '/icons/apple-touch-icon.png',
+  '/icons/icon.svg',
+];
+const SHELL_PATHS = new Set(SHELL);
+const RELAY_PATHS = new Set(['/mint', '/stt', '/tts']);
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches
+      .open(CACHE)
+      .then((cache) => cache.addAll(SHELL))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (RELAY_PATHS.has(url.pathname)) return;
+  if (!SHELL_PATHS.has(url.pathname)) return;
+  event.respondWith(caches.match(req).then((cached) => cached || fetch(req)));
+});
