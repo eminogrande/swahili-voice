@@ -63,8 +63,8 @@ check(
   !/@import|url\(/.test(cssSrc) && /system-ui/.test(cssSrc) && /min-height: 44px/.test(cssSrc),
 );
 check(
-  'offline: sw.js ships the #8 shell (cache v7 since issue #10)',
-  swSrc.includes('swahili-live-shell-v7'),
+  'offline: sw.js ships the #8 shell (cache v8 since issue #11)',
+  swSrc.includes('swahili-live-shell-v8'),
   swSrc.match(/const CACHE = '([^']+)'/)?.[1],
 );
 

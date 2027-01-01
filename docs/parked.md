@@ -28,7 +28,7 @@ with the trigger that should bring them back.
 - **Stop discards the trailing partial frame** (up to 99 ms) and sends `stt.session.close` without
   `stt.audio.commit` — exact 3200-byte frames were the requirement. Revisit in #8 if the last words
   of an utterance get lost.
-- **Service worker cache is cache-first with a fixed cache name** (currently `swahili-live-shell-v7`)
+- **Service worker cache is cache-first with a fixed cache name** (currently `swahili-live-shell-v8`)
   — shell changes need `CACHE` bumped in `public/sw.js` or installed clients keep the old shell.
   Revisit when the shell changes often or move to stale-while-revalidate if approved.
 - **`/stt` WebSocket upgrade has no Origin check** — tokens are single-use 60 s and minted only via the
@@ -59,7 +59,7 @@ with the trigger that should bring them back.
 - **Status text re-writes once per second while listening** (chunk rate) even when the text is
   unchanged — `textContent =` replaces the text node each time. Harmless (one node); revisit only if a
   screen reader complains (`#status` has no `aria-live`, by design so far).
-- **An installed PWA keeps the old shell until its next load** — the cache name bump (`v7`) installs
+- **An installed PWA keeps the old shell until its next load** — the cache name bump (`v8`) installs
   and activates on the next navigation, but the already-open page keeps its old `app.js`/`style.css`
   until reloaded. #10 did not add a "new version" prompt (out of scope). Revisit if a user reports a
   stale badge/reconnect button after a deploy.
@@ -74,10 +74,15 @@ with the trigger that should bring them back.
   the browser release the lock with the page still visible; `wakelock.js` only re-requests on
   `visibilitychange` (`public/wakelock.js:88-91`), not on the sentinel's `release` event, to avoid a
   request/release loop. Revisit if a phone on battery saver shows the screen sleeping while listening.
-- **(#9) Two harnesses pin the SW cache name literally** — now **five strings across three harnesses**:
-  `verify-socket.mjs` (3), `verify-captions.mjs` (1), `verify-wakelock.mjs` (1) assert `swahili-live-shell-v7`;
-  the #10 bump edited all five. Reading `const CACHE` from `sw.js` with a regex would make them bump-proof.
+- **(#9) Harnesses pin the SW cache name literally** — now **seven strings across five harnesses**:
+  `verify-socket.mjs` (3), `verify-captions.mjs` (1), `verify-wakelock.mjs` (1), `verify-reconnect.mjs` (1),
+  `verify-tts.mjs` (1) assert `swahili-live-shell-v8`;
+  the #10 and #11 bumps edited them all. Reading `const CACHE` from `sw.js` with a regex would make them bump-proof.
   Revisit at the next bump.
+- **(#11) Session end cuts the current TTS item mid-sentence** — `sessionEnded()` calls
+  `voiceOut.stop()` (drop queue + cut current) so no stale audio can gate a new session. With Speak on,
+  Test clip's last sentence or a Stop mic can be cut mid-word; toggle OFF deliberately lets the current
+  item finish, only session end cuts. Revisit if a user wants the last sentence to finish after Stop.
 - **(#10) A provider-initiated clean 1000 close mid-session shows `idle`, not `Error`** — Soniox ends a
   session with **no audio at all** after ~21 s (`stt.error` `request_timeout`, error_code 408 →
   `stt.session.ended`); the relay maps upstream 1000 to client 1000, so the badge goes idle with

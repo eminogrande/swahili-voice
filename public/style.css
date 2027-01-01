@@ -109,6 +109,15 @@ button:disabled { opacity: 0.5; cursor: default; }
 .badge[data-state="error"] { color: var(--fail); }
 button.reconnect { background: var(--fail); border-color: var(--fail); }
 
+/* Issue #11 voice out: the Speak state is accent-filled; Muted stays ghost.
+   The small speaking/queue indicator sits in the status row, only while active. */
+button#voice[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.voicestate {
+  color: var(--accent);
+  font: 600 12px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Diagnostics: one compact line — the active path's counters + latency tiers. */
 .micstats {
   margin: 4px 0 12px;

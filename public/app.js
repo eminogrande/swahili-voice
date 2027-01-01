@@ -19,9 +19,15 @@
 // ping/pong keepalive, and a generation counter so a stale socket can never deliver
 // events or a close into a newer session. The UI only leaves `connecting` on the first
 // real event or a short stability window, so a 4401 re-mint is invisible (#6 parked F1).
+// Issue #11: optional voice out. A Mute/Speak toggle (default Muted) queues every
+// finalized English sentence through voiceout.js (POST /tts, sequential playback).
+// While it speaks — and for a 300 ms tail — mic FRAMES are gated off (tracks stay live)
+// so the speaker output can never re-enter the mic and trigger more TTS; the status
+// reads `speaking — mic paused`. TTS errors surface via showError, never end a session.
 import { startMic, micErrorMessage } from './audio.js';
 import { connect } from './socket.js';
 import * as wakeLock from './wakelock.js';
+import * as voiceOut from './voiceout.js';
 
 const FRAME_BYTES = 3200; // 100 ms of mono s16le @ 16 kHz
 const FRAME_MS = 100;
@@ -201,6 +207,10 @@ function rateText() {
 }
 
 function phaseText(p) {
+  // Issue #11: while TTS plays (and its tail) the mic is gated; say so truthfully.
+  if ((p === 'listening' || p === 'translating' || p === 'live') && voiceOut.isSpeaking()) {
+    return mic ? 'speaking — mic paused' : 'speaking — test clip';
+  }
   switch (p) {
     case 'listening':
       return mic ? `listening — ${rateText()} chunks/s` : `listening — test clip, frame ${clipSent}/${clipTotal}`;
@@ -348,6 +358,7 @@ function sessionEnded() {
   stopHeartbeat();
   finishEnglishWaiter();
   if (mic) releaseMic(); // socket gone: never leave the mic running against a dead socket
+  voiceOut.stop(); // session over: drop the voice queue and cut any current item
   wakeLock.release(); // no session: the screen may sleep again
   $('clip').disabled = false;
   $('mic').disabled = false;
@@ -498,6 +509,7 @@ function openRelay() {
         settleFinal(msg.sw, true);
         finals++;
         showFinal(msg.sw, msg.en);
+        voiceOut.enqueue(msg.en); // issue #11: speaks only while the toggle is on Speak
         refreshSessionPhase();
         armEnglishWaiter();
       } else if (msg.type === 'translation.error') {
@@ -636,6 +648,15 @@ function renderMicStats() {
 function onMicFrame(frame) {
   // `mic` is nulled synchronously by releaseMic(), so nothing is sent after Stop.
   if (!mic || socket?.readyState !== WebSocket.OPEN) return;
+  // Issue #11 echo gate: while TTS audio plays (and ~300 ms after) no mic frame goes
+  // on the wire — the speaker output can never be transcribed and trigger more TTS.
+  // The tracks stay live; only frames are dropped, and counted. The gate is bound to
+  // this session's capture handle (`mic` above) and voiceOut.stop() clears it at session
+  // end, so a stale session can never gate a newer one.
+  if (voiceOut.isSpeaking()) {
+    window.__voice.droppedForSpeaking++;
+    return;
+  }
   if (!socket.send(frame)) return; // dropped by backpressure: not on the wire, not counted
   noteFrameSent();
   const s = window.__micStats;
@@ -773,6 +794,36 @@ const toggleMicWithLock = () => {
 $('clip').onclick = runClip;
 $('mic').onclick = toggleMicWithLock;
 $('reconnect').onclick = reconnect;
+
+// --- voice out (issue #11) ----------------------------------------------------
+// The toggle is the user gesture that unlocks audio playback (voiceout.js plays a
+// silent clip on the same element inside this click). Default Muted: nothing is
+// fetched or played until the user turns Speak on.
+const voiceBtn = $('voice');
+const voiceStateEl = $('voicestate');
+
+function renderVoice() {
+  const v = window.__voice;
+  voiceBtn.textContent = v.enabled ? 'Speak' : 'Muted';
+  voiceBtn.setAttribute('aria-pressed', String(v.enabled));
+  voiceBtn.classList.toggle('ghost', !v.enabled);
+  const active = v.playing || v.queue > 0;
+  voiceStateEl.hidden = !active;
+  voiceStateEl.textContent = active ? `${v.playing ? 'speaking' : 'queued'} · queue ${v.queue}` : '';
+}
+
+voiceBtn.onclick = () => {
+  voiceOut.setEnabled(!window.__voice.enabled);
+  renderVoice();
+};
+// Every voice state change (queue, play, ended, tail) refreshes the indicator and the
+// status line: 'speaking — mic paused' while gated, the normal phase text afterwards.
+voiceOut.subscribe(() => {
+  renderVoice();
+  renderStatus();
+});
+voiceOut.setErrorHandler((msg) => showError(msg)); // TTS errors never stop captions/mic
+renderVoice();
 
 // Issue #10: the network went away. The socket cannot survive it, so say so at once
 // instead of waiting for a TCP timeout, and offer the one tap that recovers it.
