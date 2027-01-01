@@ -29,7 +29,8 @@ flowchart LR
 
 - `server/relay.mjs` — thin relay: token mint, `/stt` WebSocket bridge, `/tts` proxy, static files, origin/rate guard.
 - `server/verify.mjs` — proof harness (`node server/verify.mjs` local or `PUBLIC_URL=https://… node server/verify.mjs`), safe to run repeatedly.
-- `public/` — static harness (`index.html`, `app.js`, `style.css`, `pcm-worklet.js`), `public/test/sw16.pcm` test clip.
+- `public/` — static harness (`index.html`, `app.js`, `style.css`, `pcm-worklet.js`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
+- `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
 - `docs/WORKERS.md` — how workers pick up and run the issue backlog.
 - `assets/` — icon.
@@ -82,6 +83,31 @@ bundled Swahili clip through the relay and renders the English translation. No m
 For local dev no env is needed (localhost origin allowed by default); to run with a custom public
 origin set `ALLOWED_ORIGINS=https://your.host`.
 
+### Deploy
+
+```bash
+./deploy.sh
+```
+
+Syncs git-tracked files from the current checkout to `/srv/swahili-voice` (preserving `.git` and
+`node_modules`), runs `npm ci --omit=dev` there, restarts `systemctl restart swahili-relay`, and
+smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
+
+### PWA / install
+
+- `public/manifest.webmanifest` — name/short_name `Swahili Live`, `start_url`/`scope` `/`,
+  `display: standalone`, 192/512 PNG icons (512 also maskable), theme/background `#0d1117`.
+- `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `style.css`,
+  `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network and never
+  intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker` exists and
+  `window.isSecureContext`.
+- `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
+  iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
+- Proven: manifest + icons served 200 with correct types, SW registers/controls page, Test clip still
+  produces English with the SW active, no console errors (headless Chrome).
+- **Unverified:** actual "Install app" on GrapheneOS Vanadium and "Add to Home Screen" on iOS Safari
+  launching full-screen (needs a human phone).
+
 ### Relay architecture
 
 ```mermaid
@@ -120,7 +146,7 @@ per-IP limit → 429 on `/mint` + `/tts`. Safe to run twice (waits out TTL and r
 1. Verify API path — **done** (see INVESTIGATION; decision: AllModels 2-hop).
 2. Token mint endpoint — short-lived client token, master key never in browser.
 3. HTTPS host — done (#3): public HTTPS relay behind Caddy; phone test pending.
-4. PWA shell — manifest, icons, service worker, installs full-screen.
+4. PWA shell — done (#4): manifest, icons, service worker, iOS meta; phone install test pending.
 5. Mic capture — Start/Stop, 16 kHz mono PCM chunks.
 6. Socket connect — fetch token, open WebSocket, Swahili hint + English target.
 7. Stream audio — 100 ms PCM chunks, live tokens back.

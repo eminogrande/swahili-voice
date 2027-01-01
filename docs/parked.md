@@ -9,8 +9,9 @@ with the trigger that should bring them back.
 - **No `/tts` length guard on the upstream response** — text is capped at 2000 chars, response size is not.
 - **Mic path (`getUserMedia` + `pcm-worklet.js`) is unverified** — no microphone in the build environment.
   Verify on a real phone in issue #5.
-- **Favicon 404** — `public/` has no `/favicon.ico` (Chrome logs one 404 network error on load); cosmetic.
-  Revisit when the PWA shell adds icons (issue #4).
+- **Service worker cache is cache-first with a fixed cache name** (`swahili-live-shell-v1`) — shell
+  changes need `CACHE` bumped in `public/sw.js` or installed clients keep the old shell. Revisit when
+  the shell changes often or move to stale-while-revalidate if approved.
 - **`/stt` WebSocket upgrade has no Origin check** — tokens are single-use 60 s and minted only via the
   guarded `/mint`; a leaked live token could be used cross-origin from a browser. Revisit if tokens
   ever get logged or shared.
