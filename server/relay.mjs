@@ -45,6 +45,11 @@ const CONTROL_TYPES = new Set(['stt.audio.commit', 'stt.audio.clear', 'stt.sessi
 // ~80 frames = 8 s of audio, far more than any live jitter needs. Constants, not knobs.
 const UPSTREAM_BUFFER_LIMIT = 256 * 1024;
 const PENDING_LIMIT = 256 * 1024;
+// Issue #10 heartbeat: WebSocket protocol pings to the upstream keep NAT bindings alive
+// on an idle session. A ping still unanswered when the next one is due means the upstream
+// is dead (two intervals, ~40 s): the client is closed with a clear reason instead of
+// waiting for a TCP timeout. Constant, not a knob.
+const UPSTREAM_PING_MS = 20_000;
 let sessionSeq = 0;
 
 // --- master key (never logged, never sent to a client) -----------------------
@@ -340,6 +345,9 @@ function bridge(client) {
   let upstreamOpen = false;
   let closed = false;
   let tail = Promise.resolve(); // keep translations in sentence order
+  // Issue #10: one outstanding upstream ping at a time; a pong clears it.
+  let awaitingPong = false;
+  let pingTimer = null;
 
   const send = (obj) => {
     if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(obj));
@@ -402,15 +410,36 @@ function bridge(client) {
   const shutdown = (code, reason, endedBy) => {
     if (closed) return;
     closed = true;
+    clearInterval(pingTimer);
     dropUpstream();
     logSession(endedBy || reason);
     if (client.readyState === WebSocket.OPEN) client.close(code, reason);
     else if (client.readyState === WebSocket.CONNECTING) client.terminate();
   };
 
+  upstream.on('pong', () => {
+    awaitingPong = false;
+  });
+
   upstream.on('open', () => {
     upstreamOpen = true;
     t.upstream_open = Date.now();
+    // Keep the upstream reachable while the user is silent (issue #10).
+    pingTimer = setInterval(() => {
+      if (closed || upstream.readyState !== WebSocket.OPEN) return;
+      if (awaitingPong) {
+        const why = 'upstream heartbeat timeout (no pong)';
+        send({ type: 'relay.error', error: why });
+        shutdown(1011, why, 'upstream heartbeat timeout');
+        return;
+      }
+      awaitingPong = true;
+      try {
+        upstream.ping();
+      } catch {
+        shutdown(1011, 'upstream ping failed', 'upstream ping failed');
+      }
+    }, UPSTREAM_PING_MS);
     // Flush immediately, in order, before anything else can be sent.
     for (const item of pending) {
       upstream.send(item);
@@ -454,6 +483,7 @@ function bridge(client) {
   upstream.on('close', (code, reason) => {
     if (closed) return;
     closed = true;
+    clearInterval(pingTimer);
     // 1005/1006/1015 cannot be sent on the wire; map anything unusual to 1011.
     const out = code === 1000 ? 1000 : 1011;
     const why = `upstream ${code} ${reason}`.slice(0, 120);
@@ -496,6 +526,11 @@ function bridge(client) {
     try {
       msg = JSON.parse(data.toString());
     } catch {
+      return;
+    }
+    // Issue #10 app-level keepalive: answered here, NEVER forwarded upstream.
+    if (msg?.type === 'ping') {
+      send({ type: 'pong' });
       return;
     }
     if (!CONTROL_TYPES.has(msg?.type)) return;

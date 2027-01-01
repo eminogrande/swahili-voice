@@ -63,7 +63,7 @@ button:disabled { opacity: 0.5; cursor: default; }
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  margin: 12px 0 0;
+  margin: 4px 0 0;
   color: var(--fg);
   font-size: 15px;
   line-height: 1.4;
@@ -82,8 +82,32 @@ button:disabled { opacity: 0.5; cursor: default; }
 .status[data-phase="listening"]::before,
 .status[data-phase="live"]::before { background: var(--ok); }
 .status[data-phase="translating"]::before { background: var(--accent); }
+.status[data-phase="error"] { color: var(--fail); }
+.status[data-phase="error"]::before { background: var(--fail); }
 .status.err { color: var(--fail); }
 .status.err::before { background: var(--fail); }
+
+/* Issue #10 badge: exactly three user-facing states — Connecting, Live, Error.
+   Hidden at idle. The Reconnect button sits beside it and only exists in `error`. */
+.statusrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 0;
+}
+.badge {
+  padding: 3px 10px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font: 600 12px/1.4 var(--font);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.badge[data-state="connecting"] { color: var(--warn); }
+.badge[data-state="live"] { color: var(--ok); }
+.badge[data-state="error"] { color: var(--fail); }
+button.reconnect { background: var(--fail); border-color: var(--fail); }
 
 /* Diagnostics: one compact line — the active path's counters + latency tiers. */
 .micstats {

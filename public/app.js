@@ -13,6 +13,12 @@
 // mic or clip session starts (inside the click, the user gesture) and released when it
 // ends: Stop at the press, socket close/error via sessionEnded(), or a start failure.
 // The module re-acquires itself on visibilitychange while the session runs.
+// Issue #10: network recovery. A `connecting|live|error` badge plus an explicit `error`
+// phase (abnormal close, socket error, terminal auth error, `offline`, dead heartbeat),
+// a one-tap Reconnect that detaches the old socket before re-minting, an app-level
+// ping/pong keepalive, and a generation counter so a stale socket can never deliver
+// events or a close into a newer session. The UI only leaves `connecting` on the first
+// real event or a short stability window, so a 4401 re-mint is invisible (#6 parked F1).
 import { startMic, micErrorMessage } from './audio.js';
 import { connect } from './socket.js';
 import * as wakeLock from './wakelock.js';
@@ -27,11 +33,20 @@ const FAIL_MS = 3000;
 // Clip path: after a translation lands, wait this long for another final before closing.
 const ENGLISH_QUIET_MS = 800;
 const ENGLISH_DEADLINE_MS = 20_000; // safety: never hang the button on a missing English
+// Issue #10: app-level keepalive. One ping at open, then every 15 s; two consecutive
+// unanswered pongs (~30 s) mean the session is dead. Manual recovery only — no auto-retry.
+const PING_INTERVAL_MS = 15_000;
+const MISSED_PONG_LIMIT = 2;
+// #6 parked F1: the relay completes the handshake before closing 4401, so `open` can
+// fire on a doomed attempt. Stay on `connecting` until a real event or this window.
+const OPEN_STABLE_MS = 500;
 
 const $ = (id) => document.getElementById(id);
 const captions = $('captions');
 const statusEl = $('status');
 const micStatsEl = $('micstats');
+const badgeEl = $('badge');
+const reconnectEl = $('reconnect');
 let partialEl = null;
 let lineCount = 0; // .line elements currently in #captions
 let socket = null; // handle from socket.js for the active session (clip or mic)
@@ -53,6 +68,20 @@ let englishWaiter = null; // clip path: resolved once the English landed and set
 let pendingPartial = null;
 let pendingScroll = false;
 let renderQueued = false;
+// Issue #10: every session gets a generation. Callbacks capture it and drop anything
+// from an older one, so a stale close can never end a newer session (#9 parked F2).
+let generation = 0;
+let sessionConfirmed = false; // a real event (or the stability window) settled this open
+let stableTimer = null;
+let heartbeatTimer = null;
+let hbGen = -1; // the generation the running heartbeat timer belongs to
+let pingsOutstanding = 0;
+let reconnecting = false;
+let lastPath = 'mic'; // which path Reconnect restarts: 'mic' | 'clip'
+
+// Read-only counters for the proof harness (server/verify-reconnect.mjs).
+window.__heartbeat = { pings: 0, pongs: 0, missed: 0, dead: false, intervalMs: PING_INTERVAL_MS };
+window.__net = { generation: 0, reconnects: 0, errors: 0, stableMs: OPEN_STABLE_MS };
 
 // --- latency (issue #7) ------------------------------------------------------
 // Every stamp is taken at the send/receive site, not after an await. `firstFrameAt`
@@ -132,6 +161,7 @@ function setPhase(p, text, isError = false) {
   statusEl.dataset.phase = p;
   statusEl.textContent = text;
   statusEl.classList.toggle('err', isError);
+  updateBadge();
 }
 
 /** An error that does not end the session: shown in red until the phase changes again. */
@@ -140,6 +170,26 @@ function showError(text, p = phase) {
   statusEl.dataset.phase = p;
   statusEl.textContent = text;
   statusEl.classList.add('err');
+  updateBadge();
+}
+
+/**
+ * The user-facing badge has exactly three states: Connecting, Live, Error. It is hidden
+ * at idle. Reconnect is offered only in the error phase.
+ */
+function updateBadge() {
+  const state =
+    phase === 'error'
+      ? 'error'
+      : phase === 'connecting'
+        ? 'connecting'
+        : phase === 'listening' || phase === 'translating' || phase === 'live'
+          ? 'live'
+          : 'idle';
+  badgeEl.dataset.state = state;
+  badgeEl.textContent = state === 'error' ? 'Error' : state === 'connecting' ? 'Connecting' : state === 'live' ? 'Live' : '';
+  badgeEl.hidden = state === 'idle';
+  reconnectEl.hidden = phase !== 'error';
 }
 
 /** Mic chunk rate over the capture so far (frozen after Stop). '…' during the first second. */
@@ -292,6 +342,10 @@ function sessionEnded() {
   clearPartial();
   busy = false;
   clearTimeout(micCloseTimer);
+  clearTimeout(stableTimer);
+  stableTimer = null;
+  sessionConfirmed = false;
+  stopHeartbeat();
   finishEnglishWaiter();
   if (mic) releaseMic(); // socket gone: never leave the mic running against a dead socket
   wakeLock.release(); // no session: the screen may sleep again
@@ -300,9 +354,103 @@ function sessionEnded() {
 }
 
 /**
+ * Closes and detaches the current socket, and invalidates its generation so any late
+ * event/close from it is ignored. Synchronous: after this returns no old socket can be
+ * OPEN, which is what makes a rapid Stop → Start (or Reconnect) safe.
+ */
+function detachSocket(reason = 'client stop') {
+  const sock = socket;
+  socket = null;
+  generation++;
+  window.__net.generation = generation;
+  clearTimeout(micCloseTimer);
+  micCloseTimer = null;
+  clearTimeout(stableTimer);
+  stableTimer = null;
+  sessionConfirmed = false;
+  stopHeartbeat();
+  if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
+    try {
+      sock.close(1000, reason);
+    } catch {}
+  }
+  return sock;
+}
+
+/**
+ * Starts a new session: the previous socket is closed and detached FIRST, so at most
+ * one socket can ever be OPEN and no late event from it reaches this session.
+ */
+function beginSession(reason) {
+  detachSocket(reason);
+  window.__heartbeat.pings = 0;
+  window.__heartbeat.pongs = 0;
+  window.__heartbeat.missed = 0;
+  window.__heartbeat.dead = false;
+}
+
+/** The failure side: tear the session down, show the reason, offer one-tap Reconnect. */
+function enterError(text) {
+  detachSocket('error');
+  sessionEnded();
+  window.__net.errors++;
+  setPhase('error', text, true);
+  renderDiagnostics();
+}
+
+/** First real event (or the stability window): the open settled, show the session phase. */
+function confirmSession() {
+  clearTimeout(stableTimer);
+  stableTimer = null;
+  if (sessionConfirmed) return;
+  sessionConfirmed = true;
+  if (phase === 'connecting') setPhase('listening', phaseText('listening'));
+}
+
+// --- heartbeat (issue #10) ---------------------------------------------------
+function stopHeartbeat() {
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+  hbGen = -1;
+  pingsOutstanding = 0;
+}
+
+function heartbeatTick(gen) {
+  if (gen !== generation) return;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  const h = window.__heartbeat;
+  if (pingsOutstanding >= MISSED_PONG_LIMIT) {
+    h.dead = true;
+    enterError(`error — connection lost (no heartbeat reply to ${pingsOutstanding} pings)`);
+    return;
+  }
+  if (socket.send(JSON.stringify({ type: 'ping' }))) {
+    pingsOutstanding++;
+    h.pings++;
+    h.missed = pingsOutstanding;
+  }
+}
+
+/** One ping straight away, then every PING_INTERVAL_MS: 2 missed pongs land at ~30 s. */
+function startHeartbeat(gen) {
+  // socket.js emits 'open' on the doomed 4401 attempt too (#6 parked F1). Re-sending a
+  // ping there would count a miss the re-mint can never answer, so a re-mint of the SAME
+  // session keeps the running timer and only resets the outstanding count.
+  if (heartbeatTimer && hbGen === gen) {
+    pingsOutstanding = 0;
+    return;
+  }
+  stopHeartbeat();
+  hbGen = gen;
+  heartbeatTick(gen);
+  heartbeatTimer = setInterval(() => heartbeatTick(gen), PING_INTERVAL_MS);
+}
+
+/**
  * Opens a session through socket.js. Resolves once the socket is open.
- * Events from a handle that is no longer the active one are ignored, so a stale
- * close can never overwrite a newer session's status.
+ * Every callback captures the session generation: events and statuses from a handle
+ * that belongs to an older generation are dropped, so a stale close can neither
+ * overwrite a newer session's status nor release its wake lock (#9 parked F2).
  */
 function openRelay() {
   resetLatency();
@@ -310,13 +458,29 @@ function openRelay() {
   finalQueue.length = 0;
   lastEnMs = null;
   setPhase('connecting', 'connecting — minting token…');
+  const gen = generation;
   // `let`, not `const`: connect() emits its first 'connecting' synchronously, before
   // the assignment below runs; the stale guard simply ignores that one early status.
   let handle;
   handle = connect({
     onEvent(msg) {
-      if (socket !== handle) return;
+      if (gen !== generation) return;
       const L = window.__latency;
+      if (msg.type === 'pong') {
+        pingsOutstanding = 0;
+        window.__heartbeat.pongs++;
+        window.__heartbeat.missed = 0;
+        return;
+      }
+      // A real event proves the session settled: leave `connecting` now (#6 F1).
+      if (
+        msg.type === 'stt.session.started' ||
+        msg.type === 'stt.transcript.partial' ||
+        msg.type === 'stt.transcript.final' ||
+        msg.type === 'translation.final'
+      ) {
+        confirmSession();
+      }
       if (msg.type === 'stt.transcript.partial') {
         if (!L.firstPartialAt) L.firstPartialAt = Date.now();
         updateLatency();
@@ -349,20 +513,40 @@ function openRelay() {
       renderDiagnostics();
     },
     onStatus(state, info) {
-      if (socket !== handle) return;
+      if (gen !== generation) return;
       if (state === 'connecting') {
-        if (info.remint) setPhase('connecting', 'reconnecting — re-minting token…');
+        // A transparent re-mint: back to connecting, never a listening/live flicker.
+        clearTimeout(stableTimer);
+        stableTimer = null;
+        sessionConfirmed = false;
+        setPhase('connecting', info.remint ? 'reconnecting — re-minting token…' : 'connecting — minting token…');
       } else if (state === 'open') {
-        setPhase('listening', phaseText('listening')); // also after a transparent re-mint
+        startHeartbeat(gen);
+        // #6 parked F1: this open may still be doomed (4401 completes the handshake).
+        // Hold `connecting` until a real event lands or the socket proves stable.
+        if (!sessionConfirmed) {
+          clearTimeout(stableTimer);
+          stableTimer = setTimeout(() => {
+            if (gen !== generation) return;
+            confirmSession();
+          }, OPEN_STABLE_MS);
+        }
       } else if (state === 'closed') {
         const why = `${info.code}${info.reason ? ' ' + info.reason : ''}`;
-        if (info.code === 1000) setPhase('idle', `idle — socket closed (${why})`);
-        else setPhase('idle', `socket closed (${why})`, true);
-        sessionEnded();
-        renderDiagnostics();
+        if (info.code === 1000) {
+          setPhase('idle', `idle — socket closed (${why})`);
+          sessionEnded();
+          renderDiagnostics();
+        } else {
+          // Any abnormal close is a failure the user must be able to recover from.
+          enterError(`error — socket closed (${why})`);
+        }
       } else if (state === 'error') {
-        showError(info.message || 'socket error', info.terminal ? 'idle' : phase);
-        if (info.terminal) sessionEnded(); // no 'closed' follows a terminal error
+        if (info.terminal) {
+          enterError(`error — ${info.message || 'socket error'}${info.code ? ` (${info.code})` : ''}`);
+        } else {
+          showError(info.message || 'socket error'); // a 'closed' follows and decides
+        }
       }
     },
   });
@@ -375,6 +559,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function runClip() {
   if (busy) return;
   busy = true;
+  lastPath = 'clip';
+  beginSession('new clip session'); // old socket closed + detached before anything else
   $('clip').disabled = true;
   $('mic').disabled = true;
   diagKind = 'clip'; // the diagnostics line shows clip frames from here on, never mic chunks
@@ -403,8 +589,8 @@ async function runClip() {
       if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ type: 'stt.session.close' }));
     }
   } catch (err) {
-    showError(String(err.message || err), 'idle');
     busy = false;
+    if (phase !== 'error') showError(String(err.message || err), 'idle');
     wakeLock.release();
     $('clip').disabled = false;
     $('mic').disabled = false;
@@ -479,6 +665,9 @@ function releaseMic() {
 
 function stopMic() {
   const sock = socket;
+  stopHeartbeat();
+  clearTimeout(stableTimer);
+  stableTimer = null;
   releaseMic();
   wakeLock.release(); // at the Stop press, not at the later socket close: no re-acquire in between
   $('clip').disabled = false;
@@ -495,15 +684,12 @@ function stopMic() {
   }
 }
 
-async function toggleMic() {
-  if (micStarting) return; // double Start refused
-  if (mic) {
-    stopMic();
-    return;
-  }
-  if (busy) return; // the button is disabled during a clip; this is the guard behind it
+/** The mic session body, shared by Start mic and Reconnect. */
+async function startMicSession() {
   micStarting = true;
   $('mic').disabled = true; // blocks a second click while startup is awaiting
+  lastPath = 'mic';
+  beginSession('new mic session'); // old socket closed + detached BEFORE the first await
   let handle = null;
   try {
     setPhase('connecting', 'connecting — requesting microphone…');
@@ -531,19 +717,49 @@ async function toggleMic() {
     wakeLock.release(); // never started listening: no lock held past the failure
     handle?.stop();
     window.__micStats = null;
-    diagKind = null;
-    renderDiagnostics();
-    const sock = socket;
-    // Detach the UI first: this socket's close must not overwrite the error status.
-    socket = null;
-    if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
-      sock.close(1000, 'mic start failed');
+    // A socket failure already entered the error phase (with Reconnect); keep it and
+    // keep the path so one tap can retry. Only a capture failure falls back to idle.
+    if (phase !== 'error') {
+      diagKind = null;
+      renderDiagnostics();
+      detachSocket('mic start failed'); // its close must not overwrite the error status
+      $('clip').disabled = false;
+      showError(micErrorMessage(err), 'idle');
     }
-    $('clip').disabled = false;
-    showError(micErrorMessage(err), 'idle');
   } finally {
     micStarting = false;
     $('mic').disabled = false;
+  }
+}
+
+async function toggleMic() {
+  if (micStarting) return; // double Start refused
+  if (mic) {
+    stopMic();
+    return;
+  }
+  if (busy) return; // the button is disabled during a clip; this is the guard behind it
+  await startMicSession();
+}
+
+/**
+ * One tap after a failure: detach whatever is left, re-mint + reopen through socket.js,
+ * re-acquire the wake lock (this tap is the user gesture) and restart the last path.
+ * Manual only — there is no automatic retry anywhere in this file.
+ */
+async function reconnect() {
+  if (reconnecting || phase !== 'error') return; // repeated taps are a no-op
+  reconnecting = true;
+  reconnectEl.disabled = true;
+  window.__net.reconnects++;
+  wakeLock.acquire();
+  detachSocket('reconnect');
+  try {
+    if (lastPath === 'clip') await runClip();
+    else await startMicSession();
+  } finally {
+    reconnecting = false;
+    reconnectEl.disabled = false;
   }
 }
 
@@ -556,6 +772,14 @@ const toggleMicWithLock = () => {
 
 $('clip').onclick = runClip;
 $('mic').onclick = toggleMicWithLock;
+$('reconnect').onclick = reconnect;
+
+// Issue #10: the network went away. The socket cannot survive it, so say so at once
+// instead of waiting for a TCP timeout, and offer the one tap that recovers it.
+window.addEventListener('offline', () => {
+  if (phase === 'error' || phase === 'idle') return;
+  enterError('error — network offline (connection lost)');
+});
 $('clear').onclick = () => {
   captions.replaceChildren();
   partialEl = null;
