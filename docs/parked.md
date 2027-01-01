@@ -7,8 +7,20 @@ with the trigger that should bring them back.
   when TCP times out. Revisit in issue #10 (network recovery / reconnect).
 - **Token TTL is a fixed 60 s constant** — no knob. Revisit only if a slow phone cold start ever needs longer.
 - **No `/tts` length guard on the upstream response** — text is capped at 2000 chars, response size is not.
-- **Mic path (`getUserMedia` + `pcm-worklet.js`) is unverified** — no microphone in the build environment.
-  Verify on a real phone in issue #5.
+- **Mic path is machine-verified only** (`server/verify-mic.mjs`, fake microphone in headless Chrome);
+  the real phone mic, permission prompt and echo behaviour are still unverified. Human phone test.
+- **No anti-alias low-pass before decimation** — `public/pcm-worklet.js` interpolates linearly, so
+  content above 8 kHz folds back. Not blocking: the fake-mic run returns the same English as the
+  direct clip. Revisit if real speech recognises worse than the clip.
+- **Stop discards the trailing partial frame** (up to 99 ms) and sends `stt.session.close` without
+  `stt.audio.commit` — exact 3200-byte frames were the requirement. Revisit in #8 if the last words
+  of an utterance get lost.
+- **Worklet output is not connected to `destination`** — Chrome pulls the graph anyway (proven); a
+  silent sink may be needed on Safari. Revisit at the phone test.
+- **One shared `ws` for the clip and mic paths** — mic Start is refused while the clip streams, and a
+  socket close releases the mic. Revisit when #6/#10 own the socket lifecycle.
+- **Mic button stays enabled during a clip run** (clicking it shows "test clip is running") and the
+  `#micstats` line is not cleared by **Clear**. Cosmetic; revisit with #8's caption UI.
 - **Service worker cache is cache-first with a fixed cache name** (`swahili-live-shell-v1`) — shell
   changes need `CACHE` bumped in `public/sw.js` or installed clients keep the old shell. Revisit when
   the shell changes often or move to stale-while-revalidate if approved.

@@ -1,13 +1,20 @@
 // Issue #2 test harness. Talks only to our own relay — no AllModels key here.
+// Issue #5: mic capture lives in audio.js (provider-agnostic); this file owns Start/Stop.
+import { startMic, micErrorMessage } from './audio.js';
+
 const FRAME_BYTES = 3200; // 100 ms of mono s16le @ 16 kHz
 const FRAME_MS = 100;
 
 const $ = (id) => document.getElementById(id);
 const captions = $('captions');
 const statusEl = $('status');
+const micStatsEl = $('micstats');
 let partialEl = null;
 let ws = null;
-let mic = null;
+let mic = null; // capture handle from audio.js, non-null only while listening
+let micStarting = false; // guards a second Start while the first is still awaiting
+let micStatsTimer = null;
+let micCloseTimer = null;
 let busy = false;
 let finals = 0;
 let lastFinalAt = 0;
@@ -77,12 +84,20 @@ async function openRelay() {
     status(`socket closed (${ev.code}${ev.reason ? ' ' + ev.reason : ''})`, ev.code !== 1000);
     clearPartial();
     busy = false;
+    clearTimeout(micCloseTimer);
+    if (mic) releaseMic(); // socket gone: never leave the mic running against a dead socket
     $('clip').disabled = false;
   };
   sock.onerror = () => status('socket error', true);
   await new Promise((resolve, reject) => {
-    sock.onopen = resolve;
-    setTimeout(() => reject(new Error('socket open timeout')), 10_000);
+    const timer = setTimeout(() => {
+      sock.close(); // do not leave a socket that may still open later
+      reject(new Error('socket open timeout'));
+    }, 10_000);
+    sock.onopen = () => {
+      clearTimeout(timer);
+      resolve();
+    };
   });
   return sock;
 }
@@ -123,46 +138,120 @@ async function runClip() {
   }
 }
 
-// --- optional mic path (unverified: no microphone in the build environment) ---
-async function toggleMic() {
-  if (mic) {
-    mic.stop();
-    mic = null;
-    $('mic').textContent = 'Start mic';
-    $('clip').disabled = false;
-    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'stt.session.close' }));
+// --- mic path (issue #5) -----------------------------------------------------
+// Counters are incremented at the send site, so `chunks`/`bytes` are what actually went
+// on the wire: ~10 chunks/s x 3200 B. Exposed for the headless proof harness.
+function micStatsLine() {
+  const s = window.__micStats;
+  const secs = Math.max((Date.now() - s.startedAt) / 1000, 0.001);
+  return `${s.chunks} chunks · ${s.bytes} B · ${(s.chunks / secs).toFixed(1)}/s · last ${s.lastChunkBytes} B · ${s.contextSampleRate} Hz → 16000 Hz`;
+}
+
+function renderMicStats() {
+  if (!window.__micStats) {
+    micStatsEl.textContent = '';
     return;
   }
-  try {
-    status('requesting microphone…');
-    const stream = await getUserMedia();
-    const ctx = new AudioContext();
-    await ctx.audioWorklet.addModule('/pcm-worklet.js');
-    const node = new AudioWorkletNode(ctx, 'pcm16k');
-    ctx.createMediaStreamSource(stream).connect(node);
-    ws = await openRelay();
-    node.port.onmessage = (ev) => {
-      if (ws?.readyState === WebSocket.OPEN) ws.send(ev.data);
-    };
-    mic = {
-      stop() {
-        node.disconnect();
-        stream.getTracks().forEach((t) => t.stop());
-        ctx.close();
-      },
-    };
-    $('mic').textContent = 'Stop mic';
-    $('clip').disabled = true;
-    status('listening — speak Swahili');
-  } catch (err) {
-    status(String(err.message || err), true);
+  const line = micStatsLine();
+  micStatsEl.textContent = line;
+  console.debug(`mic: ${line}`);
+}
+
+function onMicFrame(frame) {
+  // `mic` is nulled synchronously by releaseMic(), so nothing is sent after Stop.
+  if (!mic || ws?.readyState !== WebSocket.OPEN) return;
+  ws.send(frame);
+  const s = window.__micStats;
+  s.chunks++;
+  s.bytes += frame.byteLength;
+  s.lastChunkBytes = frame.byteLength;
+  if (frame.byteLength !== FRAME_BYTES) s.badChunks++;
+}
+
+/** Releases capture + mic UI. No status write, no socket action (callers own those). */
+function releaseMic() {
+  const handle = mic;
+  mic = null;
+  handle?.stop(); // tracks ended, worklet disconnected, AudioContext closed
+  clearInterval(micStatsTimer);
+  micStatsTimer = null;
+  if (window.__micStats) {
+    window.__micStats.trackReadyState = handle?.tracks[0]?.readyState ?? 'none';
+    renderMicStats();
+  }
+  $('mic').textContent = 'Start mic';
+  $('mic').disabled = false;
+}
+
+function stopMic() {
+  const sock = ws;
+  releaseMic();
+  $('clip').disabled = false;
+  if (sock?.readyState === WebSocket.OPEN) {
+    status('stopping — closing session…');
+    sock.send(JSON.stringify({ type: 'stt.session.close' }));
+    // The relay closes with 1000 once upstream is done; never leave a socket dangling.
+    clearTimeout(micCloseTimer);
+    micCloseTimer = setTimeout(() => {
+      if (sock.readyState === WebSocket.OPEN) sock.close(1000, 'client stop');
+    }, 5000);
+  } else {
+    status('idle');
   }
 }
 
-function getUserMedia() {
-  return navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-  });
+async function toggleMic() {
+  if (micStarting) return; // double Start refused
+  if (mic) {
+    stopMic();
+    return;
+  }
+  if (busy) {
+    status('test clip is running — wait for it to finish', true);
+    return;
+  }
+  micStarting = true;
+  $('mic').disabled = true; // blocks a second click while startup is awaiting
+  let handle = null;
+  try {
+    status('requesting microphone…');
+    handle = await startMic({ onFrame: onMicFrame });
+    mic = handle;
+    window.__micStats = {
+      chunks: 0,
+      bytes: 0,
+      lastChunkBytes: 0,
+      badChunks: 0,
+      startedAt: Date.now(),
+      contextSampleRate: handle.sampleRate,
+      trackReadyState: handle.tracks[0]?.readyState ?? 'none',
+    };
+    status('minting token…');
+    ws = await openRelay();
+    $('mic').textContent = 'Stop mic';
+    $('clip').disabled = true;
+    status('listening — speak Swahili');
+    renderMicStats();
+    micStatsTimer = setInterval(renderMicStats, 1000);
+  } catch (err) {
+    releaseMic();
+    handle?.stop();
+    window.__micStats = null;
+    renderMicStats();
+    const sock = ws;
+    if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
+      // Detach the UI first: this socket's close must not overwrite the error status.
+      sock.onclose = null;
+      sock.onerror = null;
+      sock.onmessage = null;
+      sock.close(1000, 'mic start failed');
+    }
+    $('clip').disabled = false;
+    status(micErrorMessage(err), true);
+  } finally {
+    micStarting = false;
+    $('mic').disabled = false;
+  }
 }
 
 $('clip').onclick = runClip;

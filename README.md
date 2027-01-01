@@ -29,7 +29,8 @@ flowchart LR
 
 - `server/relay.mjs` — thin relay: token mint, `/stt` WebSocket bridge, `/tts` proxy, static files, origin/rate guard.
 - `server/verify.mjs` — proof harness (`node server/verify.mjs` local or `PUBLIC_URL=https://… node server/verify.mjs`), safe to run repeatedly.
-- `public/` — static harness (`index.html`, `app.js`, `style.css`, `pcm-worklet.js`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
+- `server/verify-mic.mjs` — mic proof harness (issue #5): offline worklet maths + headless Chrome with a fake microphone, safe to run repeatedly.
+- `public/` — static harness (`index.html`, `app.js`, `audio.js` mic capture, `pcm-worklet.js` resampler, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
 - `docs/WORKERS.md` — how workers pick up and run the issue backlog.
@@ -68,8 +69,8 @@ present, TLS 1.3 h2 200, no certificate/mixed-content/network-failure errors; re
 full harness over the public URL (mint → WS `/stt` → Swahili partials/final → English) passes, with
 `en final: How are you? I want to go to the market today to buy fruit.`
 
-Unverified: real phone test on GrapheneOS Vanadium and iOS Safari (no phone in build environment);
-mic capture over HTTPS is unverified until issue #5/phone test.
+Unverified: real phone test on GrapheneOS Vanadium and iOS Safari (no phone in build environment).
+Mic capture over public HTTPS is machine-verified in issue #5 (see below); the real phone mic is not.
 
 ### Run the relay locally / dev
 
@@ -97,10 +98,11 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 
 - `public/manifest.webmanifest` — name/short_name `Swahili Live`, `start_url`/`scope` `/`,
   `display: standalone`, 192/512 PNG icons (512 also maskable), theme/background `#0d1117`.
-- `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `style.css`,
+- `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `audio.js`, `style.css`,
   `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network and never
   intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker` exists and
-  `window.isSecureContext`.
+  `window.isSecureContext`. Cache name is `swahili-live-shell-v2` (bumped in issue #5 so installed
+  clients pick up the new `app.js` + `audio.js` instead of the cached v1 shell).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
 - Proven: manifest + icons served 200 with correct types, SW registers/controls page, Test clip still
@@ -130,6 +132,37 @@ flowchart LR
 - Binds **127.0.0.1** only; fronted by Caddy over public HTTPS (see above).
 - The relay secret is random per boot unless `RELAY_SECRET` is set (tokens then survive restarts).
 
+### Mic capture (issue #5)
+
+**Start mic** → `getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true}})`
+→ `AudioWorklet` → mono downmix → continuous-phase linear resampling to 16 kHz → signed 16-bit LE
+→ frames of **exactly 3200 bytes (100 ms)** → `POST /mint` → WS `/stt`. **Stop mic** releases the
+tracks, disconnects the worklet, closes the `AudioContext` and sends `stt.session.close`.
+
+- `public/audio.js` — capture module, provider-agnostic (no socket, no DOM). `startMic({onFrame})`
+  resolves with `{stop, tracks, sampleRate}`; `stop()` is synchronous and idempotent and drops any
+  frame already in flight, so **no chunk can be sent after Stop**. Any startup failure releases
+  everything it acquired. `micErrorMessage()` turns `NotAllowedError` & co. into a clear status.
+- `public/pcm-worklet.js` — resampler. Keeps the fractional read position across render quanta and
+  the last sample of the previous quantum as look-behind, so interpolation never breaks at a block
+  boundary. Averages all input channels (mono downmix). Only ever posts full 1600-sample frames;
+  the trailing partial frame is withheld (and discarded on Stop).
+- `public/app.js` — Start/Stop, double-start guard (`micStarting` + disabled button), mic refused
+  while the test clip is streaming, counters at the send site: `window.__micStats = {chunks, bytes,
+  lastChunkBytes, badChunks, startedAt, contextSampleRate, trackReadyState}` plus a `console.debug`
+  line and an on-page counter (`#micstats`) once per second — readable on a phone with no console.
+
+Proven (see the harness below): wire-level **10.00 frames/s, every frame 3200 B**; the fake Swahili
+mic produces the same English as the direct clip — `How are you? I want to go to the market today to
+buy fruit.`; after Stop the chunk count and the wire frame count are frozen, all tracks are `ended`,
+the `AudioContext` is `closed`, no socket is left open and the status reads
+`socket closed (1000 upstream 1000 client_requested_close)`. Offline, the worklet matches continuous
+linear interpolation **bit-exactly (0 LSB)** at 16 / 44.1 / 48 / 96 kHz.
+
+**Unverified (human phone test):** real microphone on GrapheneOS Vanadium and iOS Safari — the
+permission prompt, real Swahili speech, echo behaviour, and whether Safari pulls an `AudioWorkletNode`
+that is not connected to `destination` (Chrome does).
+
 ### Verify (offline + live)
 
 ```bash
@@ -141,13 +174,30 @@ Covers ~125 s: master-key absence in `public/`, mint, clip stream to English, re
 expired token red runs, disallowed/missing origin → 403 on `/mint` + `/tts`, and burst past the
 per-IP limit → 429 on `/mint` + `/tts`. Safe to run twice (waits out TTL and rate window).
 
+Mic capture (issue #5), ~60 s, needs `google-chrome-stable` on PATH:
+
+```bash
+node server/verify-mic.mjs                                                   # live HTTPS relay
+PUBLIC_URL=http://127.0.0.1:8899 node server/verify-mic.mjs                   # local relay
+```
+
+Offline first (no browser): loads `pcm-worklet.js` with a stub `AudioWorkletProcessor` and checks
+frame size/cadence, bit-exactness against an independent continuous-interpolation reference, pitch
+preservation and mono downmix at 16/44.1/48/96 kHz. Then headless Chrome with a fake microphone (the
+bundled clip wrapped in a WAV header, generated in scratch) drives the real page over CDP and counts
+the binary frames **on the wire**, not just in the page. Red runs: double Start refused (one
+`getUserMedia`, one `AudioContext`, one socket), denied permission → clear error and no context or
+socket, Stop freezes the chunk count. Also re-checks restart-after-Stop, the service-worker-controlled
+load, and that **Test clip** still produces English afterwards. Safe to run twice: fresh Chrome
+profile, fresh token, scratch deleted on exit (`MIC_SCRATCH` to place it on the volume).
+
 ## Build checklist (GitHub issues, one at a time)
 
 1. Verify API path — **done** (see INVESTIGATION; decision: AllModels 2-hop).
 2. Token mint endpoint — short-lived client token, master key never in browser.
 3. HTTPS host — done (#3): public HTTPS relay behind Caddy; phone test pending.
 4. PWA shell — done (#4): manifest, icons, service worker, iOS meta; phone install test pending.
-5. Mic capture — Start/Stop, 16 kHz mono PCM chunks.
+5. Mic capture — done (#5): Start/Stop, 16 kHz mono s16le, exact 3200-byte frames; phone mic test pending.
 6. Socket connect — fetch token, open WebSocket, Swahili hint + English target.
 7. Stream audio — 100 ms PCM chunks, live tokens back.
 8. Live caption UI — muted provisional + solid finalized English, auto-scroll, <1 s.
