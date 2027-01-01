@@ -32,8 +32,9 @@ flowchart LR
 - `server/verify-mic.mjs` — mic proof harness (issue #5, #7): offline worklet maths + headless Chrome with a fake microphone, latency/liveness, safe to run repeatedly.
 - `server/verify-socket.mjs` — socket proof harness (issue #6): clip/mic auth, 4401 re-mint red runs, zero-gain sink, offline service-worker shell.
 - `server/verify-captions.mjs` — caption UI proof harness (issue #8): truthful status phases, bounded DOM, auto-scroll yields, separated diagnostics, phone-width contrast; writes `docs/screenshots/captions-phone.png`.
+- `server/verify-wakelock.mjs` — wake-lock proof harness (issue #9): lock requested once on Start, re-acquired exactly once per hide → show while listening, released on Stop / clip end / Stop-while-hidden, duplicate guards, unsupported-engine no-op; real `visibilitychange` round-trips via a second tab.
 - `server/fake-upstream.mjs` — test-only fixture for the #7 red runs: a scratch copy of the relay pointed at a local fake AllModels socket (slow / stalled upstream). Never touches the live service.
-- `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
+- `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `wakelock.js` screen wake lock, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
 - `docs/WORKERS.md` — how workers pick up and run the issue backlog.
@@ -105,8 +106,8 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 - `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `socket.js`, `audio.js`,
   `style.css`, `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network
   and never intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker`
-  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v5` (bumped in issue #8 for the caption-UI `app.js` +
-  `style.css`; v4 was issue #7, v3 issue #6). An installed client picks the new shell up on its
+  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v6` (bumped in issue #9 for `wakelock.js` + the
+  `app.js` that acquires it; v5 was issue #8, v4 issue #7, v3 issue #6). An installed client picks the new shell up on its
   next load (the script is re-fetched; the old cache is deleted on activate).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
@@ -256,6 +257,35 @@ the graph through the zero-gain sink (the chain and gain 0 are machine-verified 
   **warn** above the target, **fail** above 3 s (the harness numbers). A clip run never prints mic
   counters and a mic run never prints clip frames.
 
+### Wake lock (issue #9)
+
+`public/wakelock.js` — Screen Wake Lock, plain module, no dependency. The screen stays lit while a listening
+session runs so a long conversation does not die because the screen slept.
+
+- `wakeLock.acquire()` when a **mic or Test clip session starts**, from the click handler (the user gesture
+  Safari requires); `wakeLock.release()` when it ends: **Stop mic** (at the press, not at the later socket close),
+  socket closed / terminal error (`sessionEnded()`), mic start failure, clip error.
+- Feature-detected: `navigator.wakeLock` present → `isSupported` true. Missing (older engines, insecure
+  context) → `acquire()` resolves `false`, nothing throws, no console noise, no artificial keep-awake fallback.
+- **Visibility:** the browser itself drops the lock when the page is hidden; on the way back, if a session is
+  still active, the lock is re-acquired **exactly once per return**. While hidden nothing is requested or held.
+  Stop while hidden → nothing is re-acquired on return.
+- Guards: one request per session (`acquire()` while held or in flight is a no-op), `release()` idempotent, a
+  request that resolves after the session ended (or the page went hidden) is released immediately. Every
+  request/release is a `console.debug('[wakelock] …')` line; `window.__wakeLock = {supported, requested,
+  acquired, released, reacquired, held}` exposes the counters for the harness.
+
+Proven (`server/verify-wakelock.mjs`, headless Chrome, real hide/show through a second tab): Start → 1 request,
+`WakeLockSentinel.type === 'screen'`, `released === false` while listening; hide → show → exactly +1 request
+(`reacquired === 1`), twice; Stop → every sentinel `released === true`, nothing held; hide → show with no
+session → no request; **RED** hide → Stop while hidden → show → no re-acquire; **RED** rapid Stop + Start → the old
+sentinel released, exactly one new request; **RED** `acquire()` ×3 / `release()` ×3 → 1 request / 1 release;
+Test clip → held while the English lands, released at idle; **RED unsupported engine** (`navigator.wakeLock`
+stubbed away) → `isSupported` false, `acquire()` false, mic session still runs, no console errors.
+
+**Unverified (human phone test):** the screen actually staying lit past 2 minutes on GrapheneOS Vanadium and
+iOS Safari 16.4+ (headless Chrome cannot show screen timeout), and standalone-PWA mode on iOS.
+
 ### Verify (offline + live)
 
 ```bash
@@ -323,6 +353,19 @@ vice versa (also `Clear` empties the line). Computed styles/contrast are measure
 Writes `docs/screenshots/captions-phone.png` (`CAPTIONS_SHOT` to redirect). Safe to run twice
 (`CAPTIONS_SCRATCH` to place scratch on the volume).
 
+Wake lock (issue #9), ~70 s, needs `google-chrome-stable` on PATH:
+
+```bash
+node server/verify-wakelock.mjs   # live HTTPS relay (PUBLIC_URL=… for a local one)
+```
+
+Offline first: `wakelock.js` feature-detects and has no keep-awake fallback, re-acquires only while a session is
+active, `app.js` wires acquire/release, `sw.js` ships `/wakelock.js` as v6. Then headless Chrome (fake mic,
+auto-granted) drives the real page: Start → one request held; **real** `visibilitychange` round-trips (a second
+tab is activated and closed over CDP) → exactly one re-acquire each; Stop → `released === true`; the red runs
+above; Test clip; then a second page with `navigator.wakeLock` removed → silent no-op, mic still works, no
+console errors. Safe to run twice (`WAKELOCK_SCRATCH` to place scratch on the volume).
+
 ## Build checklist (GitHub issues, one at a time)
 
 1. Verify API path — **done** (see INVESTIGATION; decision: AllModels 2-hop).
@@ -333,7 +376,7 @@ Writes `docs/screenshots/captions-phone.png` (`CAPTIONS_SHOT` to redirect). Safe
 6. Socket connect — done (#6): `socket.js`, one transparent 4401 re-mint, zero-gain worklet sink; phone test pending.
 7. Stream audio — done (#7): piping proven live; first partial 1.2–1.5 s after the first frame (before the clip ends), final → English 0.6–1.75 s; backpressure + timing instrumentation; phone test pending.
 8. Live caption UI — done (#8): truthful status phases, readable dark/light captions, capped DOM, auto-scroll that yields, separated diagnostics; phone reading test pending.
-9. Wake lock — screen stays lit while listening.
+9. Wake lock — done (#9): Screen Wake Lock on Start (mic + clip), released on Stop/close, re-acquired once per return; no-op where unsupported; phone screen-on test pending.
 10. Network recovery — status badge + one-tap reconnect.
 11. Optional voice out — Mute/Speak toggle, TTS, no mic echo loop.
 12. App wrapper ready — plain JS modules, static build, Capacitor-ready.

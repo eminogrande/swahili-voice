@@ -3,13 +3,15 @@
 // v3 (issue #6): adds /socket.js and ships the refactored app.js + audio.js.
 // v4 (issue #7): ships the latency-instrumented app.js + socket.js (backpressure).
 // v5 (issue #8): ships the caption UI app.js + style.css (status phases, bounded DOM).
-const CACHE = 'swahili-live-shell-v5';
+// v6 (issue #9): adds /wakelock.js and ships the app.js that acquires it per session.
+const CACHE = 'swahili-live-shell-v6';
 const SHELL = [
   '/',
   '/index.html',
   '/app.js',
   '/socket.js',
   '/audio.js',
+  '/wakelock.js',
   '/style.css',
   '/pcm-worklet.js',
   '/manifest.webmanifest',

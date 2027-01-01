@@ -9,8 +9,13 @@
 // list capped at MAX_LINES (oldest removed for real) that only auto-scrolls while the
 // reader is near the bottom, and a diagnostics line that shows the counters of the
 // active path only (mic chunks or clip frames, never both).
+// Issue #9: the screen stays lit while a session runs — wakelock.js is acquired when a
+// mic or clip session starts (inside the click, the user gesture) and released when it
+// ends: Stop at the press, socket close/error via sessionEnded(), or a start failure.
+// The module re-acquires itself on visibilitychange while the session runs.
 import { startMic, micErrorMessage } from './audio.js';
 import { connect } from './socket.js';
+import * as wakeLock from './wakelock.js';
 
 const FRAME_BYTES = 3200; // 100 ms of mono s16le @ 16 kHz
 const FRAME_MS = 100;
@@ -289,6 +294,7 @@ function sessionEnded() {
   clearTimeout(micCloseTimer);
   finishEnglishWaiter();
   if (mic) releaseMic(); // socket gone: never leave the mic running against a dead socket
+  wakeLock.release(); // no session: the screen may sleep again
   $('clip').disabled = false;
   $('mic').disabled = false;
 }
@@ -374,6 +380,7 @@ async function runClip() {
   diagKind = 'clip'; // the diagnostics line shows clip frames from here on, never mic chunks
   clipSent = 0;
   clipTotal = 0;
+  wakeLock.acquire(); // this click is the user gesture the API requires
   renderDiagnostics();
   try {
     setPhase('connecting', 'connecting — fetching test clip…');
@@ -398,6 +405,7 @@ async function runClip() {
   } catch (err) {
     showError(String(err.message || err), 'idle');
     busy = false;
+    wakeLock.release();
     $('clip').disabled = false;
     $('mic').disabled = false;
   }
@@ -472,6 +480,7 @@ function releaseMic() {
 function stopMic() {
   const sock = socket;
   releaseMic();
+  wakeLock.release(); // at the Stop press, not at the later socket close: no re-acquire in between
   $('clip').disabled = false;
   if (sock?.readyState === WebSocket.OPEN) {
     setPhase('idle', 'stopping — closing session…');
@@ -519,6 +528,7 @@ async function toggleMic() {
     micStatsTimer = setInterval(renderMicStats, 1000);
   } catch (err) {
     releaseMic();
+    wakeLock.release(); // never started listening: no lock held past the failure
     handle?.stop();
     window.__micStats = null;
     diagKind = null;
@@ -537,8 +547,15 @@ async function toggleMic() {
   }
 }
 
+// Acquired here, inside the click handler, so the request carries the user gesture
+// (Safari requires it); it is NOT awaited so Start never waits on it.
+const toggleMicWithLock = () => {
+  if (!mic && !busy && !micStarting) wakeLock.acquire();
+  toggleMic();
+};
+
 $('clip').onclick = runClip;
-$('mic').onclick = toggleMic;
+$('mic').onclick = toggleMicWithLock;
 $('clear').onclick = () => {
   captions.replaceChildren();
   partialEl = null;

@@ -43,8 +43,8 @@ check(
 );
 const swSrc = readFileSync(join(ROOT, 'public/sw.js'), 'utf8');
 check(
-  'offline: sw.js shell list includes /socket.js, cache bumped to v5 (issue #8 shell)',
-  swSrc.includes("'/socket.js'") && swSrc.includes('swahili-live-shell-v5'),
+  'offline: sw.js shell list includes /socket.js, cache at v6 (issue #9 shell)',
+  swSrc.includes("'/socket.js'") && swSrc.includes('swahili-live-shell-v6'),
   swSrc.match(/const CACHE = '([^']+)'/)?.[1],
 );
 
@@ -396,17 +396,17 @@ try {
   await page.send('Page.reload');
   await waitFor(page, READY, 20_000, 'SW-controlled shell');
 
-  // --- (e, part 1) SW v5 controls the page and caches /socket.js -------------
+  // --- (e, part 1) SW v6 controls the page and caches /socket.js -------------
   const cacheInfo = await evaluate(page, `(async () => ({
     names: await caches.keys(),
-    shell: (await (await caches.open('swahili-live-shell-v5')).keys()).map(r => new URL(r.url).pathname),
+    shell: (await (await caches.open('swahili-live-shell-v6')).keys()).map(r => new URL(r.url).pathname),
     controlled: !!navigator.serviceWorker.controller,
   }))()`);
   check(
-    'SW v5 controls the page, older caches deleted, /socket.js precached',
+    'SW v6 controls the page, older caches deleted, /socket.js precached',
     cacheInfo.controlled &&
-      cacheInfo.names.includes('swahili-live-shell-v5') &&
-      !cacheInfo.names.some((n) => /-v[1234]$/.test(n)) &&
+      cacheInfo.names.includes('swahili-live-shell-v6') &&
+      !cacheInfo.names.some((n) => /-v[12345]$/.test(n)) &&
       cacheInfo.shell.includes('/socket.js'),
     JSON.stringify(cacheInfo.names),
   );
@@ -536,7 +536,7 @@ try {
     connectType: await import('/socket.js').then((m) => typeof m.connect),
   }))()`);
   check(
-    '(e) offline reload: SW v5 serves the shell and /socket.js from cache',
+    '(e) offline reload: SW v6 serves the shell and /socket.js from cache',
     offlineProof.controlled && offlineProof.connectType === 'function',
     JSON.stringify(offlineProof),
   );
