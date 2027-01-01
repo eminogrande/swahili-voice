@@ -42,10 +42,12 @@ check(
   'no document./window./storage references',
 );
 const swSrc = readFileSync(join(ROOT, 'public/sw.js'), 'utf8');
+// Issue #12: the cache name is read from sw.js, never pinned to a literal here.
+const SW_CACHE = swSrc.match(/const CACHE = '([^']+)'/)?.[1];
 check(
-  'offline: sw.js shell list includes /socket.js, cache at v8 (issue #11 shell)',
-  swSrc.includes("'/socket.js'") && swSrc.includes('swahili-live-shell-v8'),
-  swSrc.match(/const CACHE = '([^']+)'/)?.[1],
+  'offline: sw.js shell list includes /socket.js, versioned cache name read from sw.js',
+  swSrc.includes("'/socket.js'") && /^swahili-live-shell-v\d+$/.test(SW_CACHE ?? ''),
+  SW_CACHE,
 );
 
 // --- fake microphone ---------------------------------------------------------
@@ -396,17 +398,17 @@ try {
   await page.send('Page.reload');
   await waitFor(page, READY, 20_000, 'SW-controlled shell');
 
-  // --- (e, part 1) SW v8 controls the page and caches /socket.js -------------
+  // --- (e, part 1) the current SW cache controls the page and caches /socket.js
   const cacheInfo = await evaluate(page, `(async () => ({
     names: await caches.keys(),
-    shell: (await (await caches.open('swahili-live-shell-v8')).keys()).map(r => new URL(r.url).pathname),
+    shell: (await (await caches.open(${JSON.stringify(SW_CACHE)})).keys()).map(r => new URL(r.url).pathname),
     controlled: !!navigator.serviceWorker.controller,
   }))()`);
   check(
-    'SW v8 controls the page, older caches deleted, /socket.js precached',
+    'SW (cache name read from sw.js) controls the page, older caches deleted, /socket.js precached',
     cacheInfo.controlled &&
-      cacheInfo.names.includes('swahili-live-shell-v8') &&
-      !cacheInfo.names.some((n) => /-v[123456]$/.test(n)) &&
+      cacheInfo.names.includes(${JSON.stringify(SW_CACHE)}) &&
+      !cacheInfo.names.some((n) => n !== ${JSON.stringify(SW_CACHE)}) &&
       cacheInfo.shell.includes('/socket.js'),
     JSON.stringify(cacheInfo.names),
   );
@@ -536,7 +538,7 @@ try {
     connectType: await import('/socket.js').then((m) => typeof m.connect),
   }))()`);
   check(
-    '(e) offline reload: SW v8 serves the shell and /socket.js from cache',
+    '(e) offline reload: the SW serves the shell and /socket.js from cache',
     offlineProof.controlled && offlineProof.connectType === 'function',
     JSON.stringify(offlineProof),
   );

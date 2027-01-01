@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Swahili Live — phone web app, live Swahili captions auto-translated to English.",
   "scripts": {
-    "start": "node server/relay.mjs"
+    "start": "node server/relay.mjs",
+    "verify": "node server/verify-all.mjs"
   },
   "dependencies": {
     "ws": "^8.18.0"

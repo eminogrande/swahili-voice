@@ -90,10 +90,12 @@ check(
   'offline: index.html ships the Muted-by-default toggle and the speaking indicator',
   /id="voice"[^>]*>Muted</.test(htmlSrc) && /id="voicestate"[^>]*hidden/.test(htmlSrc),
 );
+// Issue #12: the cache name is read from sw.js, never pinned to a literal here.
+const SW_CACHE = swSrc.match(/const CACHE = '([^']+)'/)?.[1];
 check(
-  'offline: sw.js shell list includes /voiceout.js, cache bumped to v8',
-  swSrc.includes("'/voiceout.js'") && swSrc.includes('swahili-live-shell-v8'),
-  swSrc.match(/const CACHE = '([^']+)'/)?.[1],
+  'offline: sw.js shell list includes /voiceout.js, versioned cache name read from sw.js',
+  swSrc.includes("'/voiceout.js'") && /^swahili-live-shell-v\d+$/.test(SW_CACHE ?? ''),
+  SW_CACHE,
 );
 
 // --- node-side: the relay's /tts really returns valid mp3 -----------------------

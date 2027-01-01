@@ -118,11 +118,13 @@ check(
     /awaitingPong/.test(relaySrc) &&
     /upstream heartbeat timeout/.test(relaySrc),
 );
+// Issue #12: the cache name is read from sw.js, never pinned to a literal here.
+const SW_CACHE = swSrc.match(/const CACHE = '([^']+)'/)?.[1];
 check(
-  'offline: sw.js cache bumped to v8 and still precaches the changed shell files',
-  swSrc.includes('swahili-live-shell-v8') &&
+  'offline: sw.js carries a versioned cache name (read from sw.js) and still precaches the changed shell files',
+  /^swahili-live-shell-v\d+$/.test(SW_CACHE ?? '') &&
     ["'/app.js'", "'/index.html'", "'/style.css'", "'/socket.js'", "'/wakelock.js'"].every((f) => swSrc.includes(f)),
-  swSrc.match(/const CACHE = '([^']+)'/)?.[1],
+  SW_CACHE,
 );
 check(
   'offline: index.html ships the badge and a Reconnect button, both hidden at idle',

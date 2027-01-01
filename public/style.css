@@ -6,6 +6,12 @@
   --muted: #9ea7b3;
   --line: #21262d;
   --accent: #2f81f7;
+  /* Issue #12: filled-button backgrounds are a shade deeper than the indicator
+     accent/danger so white button text reaches >= 4.5:1 (WCAG AA) on a phone.
+     Measured at 390 px: 4.63:1 (accent buttons) and 4.61:1 (Reconnect).
+     The --accent/--fail indicator colours (dots, badges, voice state) are unchanged. */
+  --btn-accent: #1f6feb;
+  --btn-danger: #da3633;
   --ok: #3fb950;
   --warn: #d29922;
   --fail: #f85149;
@@ -21,6 +27,9 @@
     --muted: #59636e;
     --line: #d0d7de;
     --accent: #0969da;
+    /* Light theme already passes AA (5.19:1 / 5.36:1 measured at 390 px): unchanged. */
+    --btn-accent: #0969da;
+    --btn-danger: #cf222e;
     --ok: #1a7f37;
     --warn: #9a6700;
     --fail: #cf222e;
@@ -50,7 +59,7 @@ button {
   padding: 10px 18px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: var(--accent);
+  background: var(--btn-accent);
   color: #fff;
   font: 600 16px/1.2 var(--font);
   cursor: pointer;
@@ -107,11 +116,11 @@ button:disabled { opacity: 0.5; cursor: default; }
 .badge[data-state="connecting"] { color: var(--warn); }
 .badge[data-state="live"] { color: var(--ok); }
 .badge[data-state="error"] { color: var(--fail); }
-button.reconnect { background: var(--fail); border-color: var(--fail); }
+button.reconnect { background: var(--btn-danger); border-color: var(--btn-danger); }
 
 /* Issue #11 voice out: the Speak state is accent-filled; Muted stays ghost.
    The small speaking/queue indicator sits in the status row, only while active. */
-button#voice[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+button#voice[aria-pressed="true"] { background: var(--btn-accent); border-color: var(--btn-accent); color: #fff; }
 .voicestate {
   color: var(--accent);
   font: 600 12px/1.4 var(--mono);
