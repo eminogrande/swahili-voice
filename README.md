@@ -33,7 +33,8 @@ flowchart LR
 - `server/verify-socket.mjs` — socket proof harness (issue #6): clip/mic auth, 4401 re-mint red runs, zero-gain sink, offline service-worker shell.
 - `server/verify-captions.mjs` — caption UI proof harness (issue #8): truthful status phases, bounded DOM, auto-scroll yields, separated diagnostics, phone-width contrast; writes `docs/screenshots/captions-phone.png`.
 - `server/verify-wakelock.mjs` — wake-lock proof harness (issue #9): lock requested once on Start, re-acquired exactly once per hide → show while listening, released on Stop / clip end / Stop-while-hidden, duplicate guards, unsupported-engine no-op; real `visibilitychange` round-trips via a second tab.
-- `server/fake-upstream.mjs` — test-only fixture for the #7 red runs: a scratch copy of the relay pointed at a local fake AllModels socket (slow / stalled upstream). Never touches the live service.
+- `server/verify-reconnect.mjs` — network-recovery proof harness (issue #10): error badge + one-tap Reconnect, app-level ping/pong heartbeat, 95 s idle session, rapid Stop→Start / Reconnect one-socket invariant, invisible 4401 re-mint, and the relay heartbeat red runs.
+- `server/fake-upstream.mjs` — test-only fixture for the #7/#10 red runs: a scratch copy of the relay pointed at a local fake AllModels socket (slow / stalled / no-pong / counting upstream). Never touches the live service.
 - `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `wakelock.js` screen wake lock, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
@@ -106,8 +107,8 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 - `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `socket.js`, `audio.js`,
   `style.css`, `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network
   and never intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker`
-  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v6` (bumped in issue #9 for `wakelock.js` + the
-  `app.js` that acquires it; v5 was issue #8, v4 issue #7, v3 issue #6). An installed client picks the new shell up on its
+  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v7` (bumped in issue #10 for the error badge +
+  Reconnect in `app.js`/`index.html`/`style.css`; v6 was issue #9, v5 issue #8, v4 issue #7, v3 issue #6). An installed client picks the new shell up on its
   next load (the script is re-fetched; the old cache is deleted on activate).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
@@ -141,6 +142,9 @@ flowchart LR
   queue while the upstream connects and the upstream socket's send buffer are each capped at 256 KiB
   (`dropped_pending` / `dropped_upstream`, counted and logged). A stalled upstream surfaces as
   `relay.error` then close **1011** with the reason; a backed-up upstream is terminated, not waited on.
+- **Heartbeat (issue #10):** `{type:'ping'}` from the client is answered with `{type:'pong'}` by the relay
+  itself and never forwarded upstream. The relay sends WebSocket protocol pings to the upstream every
+  20 s; a ping unanswered when the next is due closes the client with `relay.error` + **1011**.
 - `permessage-deflate` is off on both hops (the `ws` client default is on; PCM frames gained nothing
   from zlib).
 
@@ -286,6 +290,68 @@ stubbed away) → `isSupported` false, `acquire()` false, mic session still runs
 **Unverified (human phone test):** the screen actually staying lit past 2 minutes on GrapheneOS Vanadium and
 iOS Safari 16.4+ (headless Chrome cannot show screen timeout), and standalone-PWA mode on iOS.
 
+### Network recovery (issue #10)
+
+`public/app.js` + `public/index.html` + `public/style.css` + `server/relay.mjs`.
+
+- **Badge** (`#badge`): exactly three user-facing states — **Connecting** (`connecting`), **Live**
+  (`listening`/`translating`/`live`), **Error** (`error`, red). Hidden at idle. The detailed `#status`
+  line from #8 is unchanged; the badge is the one-glance summary.
+- **Error phase** (`#status[data-phase="error"]`, red dot + red text) is entered on: an abnormal socket
+  close (any code other than a clean 1000), a terminal auth error from `socket.js` (`info.terminal`),
+  a dead heartbeat, and the window `offline` event. The text carries the reason and the close code,
+  e.g. `error — socket closed (1011 upstream heartbeat timeout (no pong))`. A non-terminal socket
+  error is always followed by `closed` (socket.js contract), which enters Error. Cleared by a
+  successful reconnect.
+- **One-tap Reconnect** (`#reconnect`, visible only in `error`): closes and detaches the old socket,
+  re-mints and reopens through `socket.js`, re-acquires the wake lock inside the tap (the user gesture),
+  and restarts the last path (mic or Test clip) → `connecting` → `live` when events resume. **Manual
+  only — there is no automatic retry, timer or backoff anywhere in `app.js`.**
+- **One socket invariant:** every session takes a **generation** number; `detachSocket()` closes and
+  detaches the previous socket *synchronously before the first await* of a new session, and every
+  `onEvent`/`onStatus` callback drops anything from an older generation. A stale socket can therefore
+  neither deliver a caption nor end the new session nor release its wake lock (closes #9 parked F2).
+- **Heartbeat (parked from #2):** the client sends `{type:'ping'}` at open and then every **15 s**;
+  the relay answers `{type:'pong'}` itself and **never forwards a ping upstream**. Two consecutive
+  unanswered pings (~30 s) → the session is declared dead → close → Error + Reconnect. The relay also
+  sends **WebSocket protocol pings to the upstream every 20 s** (NAT keepalive); a ping still unanswered
+  when the next is due (~40 s) closes the client with `relay.error` + **1011 `upstream heartbeat timeout
+  (no pong)`**. Counters: `window.__heartbeat = {pings, pongs, missed, dead, intervalMs}` and
+  `window.__net = {generation, reconnects, errors, stableMs}`.
+- **Invisible re-mint (#6 parked F1):** the relay completes the WS handshake before closing 4401, so
+  `open` can fire on a doomed attempt. The UI now stays on `connecting` until the **first real event**
+  (`stt.session.started` / a transcript event / `translation.final`) or a **500 ms** stability window
+  after open, so a stale-token re-mint never flickers into listening/live.
+
+Proven (`server/verify-reconnect.mjs`, 43 checks, live HTTPS): **RED** network drop mid-session
+(`Network.emulateNetworkConditions offline`) → `error` in **19 ms**, badge Error in the `--fail` colour,
+Reconnect visible, reason text present, socket closed, mic released, no wake lock held; back online →
+one tap → **exactly one** new socket, badge Live, English resumes, lock re-acquired; **idle 95 s** (mic
+on, nobody speaking) → no close, 7 pings / 7 pongs; **RED** rapid Stop→Start ×5 and Reconnect ×5 rounds
+(25 taps) → `maxOpen === 1`, exactly 5 new sockets, 5 reconnects started (repeated taps refused); **RED**
+events and an abnormal close delivered on the closed previous socket are ignored (no caption, no status
+change, wake lock still held); **RED** stale/used token → 2 mints, 2 sockets, phase sequence
+`connecting → connecting → connecting(re-mint) → listening` with **no listening/live before the re-mint**;
+**RED** two 4401s → Error with the code in the text and **no new socket or mint within 8 s**; **RED**
+against a local counting fake upstream: 3 pings → **3 pongs**, upstream text-frame count **unchanged**
+(no `ping` type ever forwarded) while 2 audio frames **are** forwarded, and ≥1 upstream protocol ping
+observed; **RED** a no-pong upstream → close **1011 `upstream heartbeat timeout (no pong)`** with a
+preceding `relay.error`.
+
+**Known limit (proven, not worked around):** a session with **no audio at all** cannot stay open —
+Soniox itself answers `stt.error` `request_timeout` (408) after **~21 s** and ends the session; the relay
+maps that to a clean 1000. Our heartbeat keeps the client hop alive (one pong per ping) but cannot keep
+the provider session alive. The 95 s idle proof therefore runs with the mic streaming (a session that is
+idle for the *user*). See `docs/parked.md`.
+
+**Unverified (human phone test):** real airplane mode on GrapheneOS Vanadium and iOS Safari — the
+`offline` event timing, the badge/reconnect tap on a real touchscreen, and cellular NAT behaviour.
+
+The error state at phone width (390×844) is written by the harness to
+`docs/screenshots/reconnect-error-phone.png`:
+
+![Error badge and one-tap Reconnect at phone width](docs/screenshots/reconnect-error-phone.png)
+
 ### Verify (offline + live)
 
 ```bash
@@ -360,11 +426,26 @@ node server/verify-wakelock.mjs   # live HTTPS relay (PUBLIC_URL=… for a local
 ```
 
 Offline first: `wakelock.js` feature-detects and has no keep-awake fallback, re-acquires only while a session is
-active, `app.js` wires acquire/release, `sw.js` ships `/wakelock.js` as v6. Then headless Chrome (fake mic,
+active, `app.js` wires acquire/release, `sw.js` ships `/wakelock.js` as v7. Then headless Chrome (fake mic,
 auto-granted) drives the real page: Start → one request held; **real** `visibilitychange` round-trips (a second
 tab is activated and closed over CDP) → exactly one re-acquire each; Stop → `released === true`; the red runs
 above; Test clip; then a second page with `navigator.wakeLock` removed → silent no-op, mic still works, no
 console errors. Safe to run twice (`WAKELOCK_SCRATCH` to place scratch on the volume).
+
+Network recovery (issue #10), ~4 min, needs `google-chrome-stable` on PATH:
+
+```bash
+node server/verify-reconnect.mjs   # live HTTPS relay (PUBLIC_URL=… for a local one)
+```
+
+Offline first: `app.js` has the error phase, the three-state badge, the generation guards, the 15 s / 2-missed-pong
+heartbeat and **no** auto-retry timer; `relay.mjs` answers `ping` before any forwarding and pings the upstream on an
+interval; `sw.js` is v7; `index.html`/`style.css` ship the badge and the red error style. Then headless Chrome (fake
+mic) drives the real page through every red run listed above, while three wall-clock proofs run in parallel: a
+no-audio session (the proven Soniox 408 limit), a **counting** fake upstream (ping never forwarded, one pong per ping,
+audio still forwarded, upstream protocol pings) and a **no-pong** fake upstream (close 1011 with the heartbeat reason).
+preceding `relay.error`. Writes `docs/screenshots/reconnect-error-phone.png` (`RECONNECT_SHOT` to redirect).
+Safe to run twice (`RECONNECT_SCRATCH` to place scratch on the volume).
 
 ## Build checklist (GitHub issues, one at a time)
 
@@ -377,7 +458,7 @@ console errors. Safe to run twice (`WAKELOCK_SCRATCH` to place scratch on the vo
 7. Stream audio — done (#7): piping proven live; first partial 1.2–1.5 s after the first frame (before the clip ends), final → English 0.6–1.75 s; backpressure + timing instrumentation; phone test pending.
 8. Live caption UI — done (#8): truthful status phases, readable dark/light captions, capped DOM, auto-scroll that yields, separated diagnostics; phone reading test pending.
 9. Wake lock — done (#9): Screen Wake Lock on Start (mic + clip), released on Stop/close, re-acquired once per return; no-op where unsupported; phone screen-on test pending.
-10. Network recovery — status badge + one-tap reconnect.
+10. Network recovery — done (#10): Connecting/Live/Error badge, one-tap Reconnect, app-level heartbeat + upstream keepalive, one-socket generation guard, invisible 4401 re-mint; phone airplane-mode test pending.
 11. Optional voice out — Mute/Speak toggle, TTS, no mic echo loop.
 12. App wrapper ready — plain JS modules, static build, Capacitor-ready.
 

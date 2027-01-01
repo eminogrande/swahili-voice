@@ -4,7 +4,8 @@
 // v4 (issue #7): ships the latency-instrumented app.js + socket.js (backpressure).
 // v5 (issue #8): ships the caption UI app.js + style.css (status phases, bounded DOM).
 // v6 (issue #9): adds /wakelock.js and ships the app.js that acquires it per session.
-const CACHE = 'swahili-live-shell-v6';
+// v7 (issue #10): ships the error phase + badge + Reconnect (app.js, index.html, style.css).
+const CACHE = 'swahili-live-shell-v7';
 const SHELL = [
   '/',
   '/index.html',

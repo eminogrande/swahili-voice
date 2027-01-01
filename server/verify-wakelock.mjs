@@ -10,7 +10,7 @@
 // visibilitychange round-trip is produced by activating another target (tab) and back.
 //
 // Checks:
-//   offline: wakelock.js feature-detects, is in the SW shell list, cache bumped to v6
+//   offline: wakelock.js feature-detects, is in the SW shell list, cache bumped to v7
 //   mic:   Start -> lock requested once, held (released === false) while listening
 //          hide -> show while listening -> re-acquired EXACTLY once (counted)
 //          Stop -> sentinel released (released === true), nothing held afterwards
@@ -65,8 +65,8 @@ check(
   `${(appSrc.match(/wakeLock\.acquire\(\)/g) || []).length} acquire, ${(appSrc.match(/wakeLock\.release\(\)/g) || []).length} release sites`,
 );
 check(
-  'offline: sw.js shell list includes /wakelock.js, cache bumped to v6',
-  swSrc.includes("'/wakelock.js'") && swSrc.includes('swahili-live-shell-v6'),
+  'offline: sw.js shell list includes /wakelock.js, cache bumped to v7',
+  swSrc.includes("'/wakelock.js'") && swSrc.includes('swahili-live-shell-v7'),
   swSrc.match(/const CACHE = '([^']+)'/)?.[1],
 );
 

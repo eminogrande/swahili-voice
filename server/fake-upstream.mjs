@@ -10,6 +10,11 @@
 //                   -> relay: handshake timeout -> relay.error + close 1011.
 //   mode 'slow':    the fake upstream completes the WebSocket handshake and then
 //                   never reads. -> relay: upstream.bufferedAmount grows -> drops.
+//   mode 'nopong':  completes the handshake, reads and discards, never answers a ping.
+//                   -> relay (issue #10): upstream heartbeat timeout -> close 1011.
+//   mode 'count':   a real `ws` server that completes the handshake, answers pings and
+//                   COUNTS what the relay forwards (binary frames, JSON types, pings).
+//                   -> issue #10 red run: {type:'ping'} must never appear upstream.
 //
 // The master key is still read by the copied relay (same file, same rules); the fake
 // upstream never sees it because it never completes a real session.
@@ -20,6 +25,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const RELAY_SRC = join(ROOT, 'server/relay.mjs');
@@ -45,9 +51,50 @@ function acceptKey(key) {
 }
 
 /**
+ * Issue #10: a counting upstream. A real `ws` server (so it answers protocol pings)
+ * that records every frame the relay forwards, by kind and JSON type.
+ */
+function startCountingUpstream() {
+  return new Promise((resolve, reject) => {
+    const connections = new Set();
+    const counts = { binary: 0, text: 0, types: {}, pings: 0, pongs: 0 };
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, perMessageDeflate: false });
+    wss.on('error', reject);
+    wss.on('connection', (ws, req) => {
+      connections.add(req.socket);
+      req.socket.on('close', () => connections.delete(req.socket));
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) {
+          counts.binary++;
+          return;
+        }
+        counts.text++;
+        try {
+          const type = JSON.parse(data.toString())?.type ?? '(no type)';
+          counts.types[type] = (counts.types[type] || 0) + 1;
+        } catch {
+          counts.types['(unparsable)'] = (counts.types['(unparsable)'] || 0) + 1;
+        }
+      });
+      ws.on('ping', () => counts.pings++);
+      ws.on('pong', () => counts.pongs++);
+    });
+    wss.on('listening', () =>
+      resolve({
+        port: wss.address().port,
+        connections,
+        counts,
+        close: () => new Promise((r) => wss.close(() => r())),
+      }),
+    );
+  });
+}
+
+/**
  * Starts the fake upstream in `mode`. Resolves with { port, close, connections }.
  */
 export function startFakeUpstream(mode) {
+  if (mode === 'count') return startCountingUpstream();
   return new Promise((resolve, reject) => {
     const connections = new Set();
     const server = createServer((sock) => {
@@ -56,6 +103,7 @@ export function startFakeUpstream(mode) {
       sock.on('close', () => connections.delete(sock));
       if (mode === 'stalled') return; // accept, then silence: the upgrade never completes
       // 'slow': answer the upgrade once, then stop reading so the sender backs up.
+      // 'nopong': answer it and keep reading, but never write anything back (no pong).
       let answered = false;
       sock.once('data', (chunk) => {
         if (answered) return;
@@ -68,7 +116,8 @@ export function startFakeUpstream(mode) {
             `Sec-WebSocket-Accept: ${acceptKey(m ? m[1] : '')}\r\n` +
             '\r\n',
         );
-        sock.pause(); // never read another byte
+        if (mode === 'nopong') sock.resume(); // read and discard, never answer a ping
+        else sock.pause(); // never read another byte
       });
     });
     server.on('error', reject);
@@ -131,7 +180,7 @@ export async function startFixtureRelay(mode, { scratchBase } = {}) {
     await upstream.close();
     try { rmSync(scratch, { recursive: true, force: true }); } catch {}
   };
-  return { url: origin, origin, port, upstreamPort: upstream.port, logs: () => logs, stop };
+  return { url: origin, origin, port, upstreamPort: upstream.port, counts: upstream.counts, logs: () => logs, stop };
 }
 
 /** Parses the per-session `relay.timing {...}` lines out of the fixture's stdout. */
