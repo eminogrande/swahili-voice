@@ -30,7 +30,8 @@ flowchart LR
 - `server/relay.mjs` — thin relay: token mint, `/stt` WebSocket bridge, `/tts` proxy, static files, origin/rate guard.
 - `server/verify.mjs` — proof harness (`node server/verify.mjs` local or `PUBLIC_URL=https://… node server/verify.mjs`), safe to run repeatedly.
 - `server/verify-mic.mjs` — mic proof harness (issue #5): offline worklet maths + headless Chrome with a fake microphone, safe to run repeatedly.
-- `public/` — static harness (`index.html`, `app.js`, `audio.js` mic capture, `pcm-worklet.js` resampler, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
+- `server/verify-socket.mjs` — socket proof harness (issue #6): clip/mic auth, 4401 re-mint red runs, zero-gain sink, offline service-worker shell.
+- `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
 - `docs/WORKERS.md` — how workers pick up and run the issue backlog.
@@ -98,11 +99,11 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 
 - `public/manifest.webmanifest` — name/short_name `Swahili Live`, `start_url`/`scope` `/`,
   `display: standalone`, 192/512 PNG icons (512 also maskable), theme/background `#0d1117`.
-- `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `audio.js`, `style.css`,
-  `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network and never
-  intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker` exists and
-  `window.isSecureContext`. Cache name is `swahili-live-shell-v2` (bumped in issue #5 so installed
-  clients pick up the new `app.js` + `audio.js` instead of the cached v1 shell).
+- `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `socket.js`, `audio.js`,
+  `style.css`, `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network
+  and never intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker`
+  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v3` (bumped in issue #6 so
+  installed clients pick up `socket.js` and the refactored `app.js` + `audio.js`).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
 - Proven: manifest + icons served 200 with correct types, SW registers/controls page, Test clip still
@@ -132,6 +133,31 @@ flowchart LR
 - Binds **127.0.0.1** only; fronted by Caddy over public HTTPS (see above).
 - The relay secret is random per boot unless `RELAY_SECRET` is set (tokens then survive restarts).
 
+### Socket module (issue #6)
+
+`public/socket.js` owns the whole credential/socket lifecycle, provider-agnostic, no DOM:
+
+```js
+const handle = connect({ onEvent, onStatus });
+await handle.opened;        // resolves once the socket is open, rejects on terminal failure
+handle.send(frame);         // no-op unless OPEN
+handle.close(1000, 'done'); // user stop: never triggers the re-mint
+```
+
+- Mints **immediately before every open** (`POST /mint` → `wss://…/stt?token=…`).
+- `onStatus(state, info)`: `connecting | open | closed | error`; `info.attempts` always present,
+  `closed` carries `{code, reason}`, `error` carries `{message, terminal}` (+ `{code, reason}` for
+  auth failures). A non-terminal `error` is always followed by `closed`; a terminal one is not.
+- **4401 → re-mint and reconnect exactly once, transparently.** A second 4401 is a terminal error
+  (`authentication failed twice (4401 …)`), `attempts == 2`, no retry storm. Both the Test clip and
+  the mic path go through this module (the shared raw `ws` duplication from #16 F4 is gone).
+- 10 s open timeout per attempt; a user `close()` never triggers a re-mint.
+
+Proven (`server/verify-socket.mjs`, live HTTPS): clip and mic each open with one mint, one socket,
+zero 4401s and close 1000; RED stale/used token → exactly one re-mint → open → English arrives;
+RED forced double-4401 → terminal `error` with code 4401, `attempts == 2`, no new socket or mint
+within 10 s; SW v3 controls the page and serves the shell incl. `/socket.js` on an **offline reload**.
+
 ### Mic capture (issue #5)
 
 **Start mic** → `getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true}})`
@@ -143,6 +169,10 @@ tracks, disconnects the worklet, closes the `AudioContext` and sends `stt.sessio
   resolves with `{stop, tracks, sampleRate}`; `stop()` is synchronous and idempotent and drops any
   frame already in flight, so **no chunk can be sent after Stop**. Any startup failure releases
   everything it acquired. `micErrorMessage()` turns `NotAllowedError` & co. into a clear status.
+- `public/audio.js` also wires `source → worklet → gain(0) → ctx.destination` (issue #6, #16 review
+  F1): Safari only runs a worklet whose output is pulled by the destination, and the zero gain keeps
+  it inaudible. Proven in headless Chrome: the connection chain exists, every gain value is 0, and
+  the wire cadence stays ~10 frames/s × 3200 B.
 - `public/pcm-worklet.js` — resampler. Keeps the fractional read position across render quanta and
   the last sample of the previous quantum as look-behind, so interpolation never breaks at a block
   boundary. Averages all input channels (mono downmix). Only ever posts full 1600-sample frames;
@@ -160,8 +190,8 @@ the `AudioContext` is `closed`, no socket is left open and the status reads
 linear interpolation **bit-exactly (0 LSB)** at 16 / 44.1 / 48 / 96 kHz.
 
 **Unverified (human phone test):** real microphone on GrapheneOS Vanadium and iOS Safari — the
-permission prompt, real Swahili speech, echo behaviour, and whether Safari pulls an `AudioWorkletNode`
-that is not connected to `destination` (Chrome does).
+permission prompt, real Swahili speech, echo behaviour, and whether iOS Safari now actually pulls
+the graph through the zero-gain sink (the chain and gain 0 are machine-verified in Chrome only).
 
 ### Verify (offline + live)
 
@@ -191,6 +221,18 @@ socket, Stop freezes the chunk count. Also re-checks restart-after-Stop, the ser
 load, and that **Test clip** still produces English afterwards. Safe to run twice: fresh Chrome
 profile, fresh token, scratch deleted on exit (`MIC_SCRATCH` to place it on the volume).
 
+Socket module (issue #6), ~2 min, needs `google-chrome-stable` on PATH:
+
+```bash
+node server/verify-socket.mjs                                                # live HTTPS relay
+PUBLIC_URL=http://127.0.0.1:8899 node server/verify-socket.mjs               # local relay
+```
+
+Offline first: `socket.js` has no DOM references and `sw.js` precaches it as v3. Then headless
+Chrome (fake mic) checks clip + mic auth (one mint, one socket, no 4401, close 1000), the
+zero-gain sink chain, the stale-token and double-4401 red runs above, and an offline reload served
+by the service worker. Safe to run twice (`SOCKET_SCRATCH` to place scratch on the volume).
+
 ## Build checklist (GitHub issues, one at a time)
 
 1. Verify API path — **done** (see INVESTIGATION; decision: AllModels 2-hop).
@@ -198,7 +240,7 @@ profile, fresh token, scratch deleted on exit (`MIC_SCRATCH` to place it on the 
 3. HTTPS host — done (#3): public HTTPS relay behind Caddy; phone test pending.
 4. PWA shell — done (#4): manifest, icons, service worker, iOS meta; phone install test pending.
 5. Mic capture — done (#5): Start/Stop, 16 kHz mono s16le, exact 3200-byte frames; phone mic test pending.
-6. Socket connect — fetch token, open WebSocket, Swahili hint + English target.
+6. Socket connect — done (#6): `socket.js`, one transparent 4401 re-mint, zero-gain worklet sink; phone test pending.
 7. Stream audio — 100 ms PCM chunks, live tokens back.
 8. Live caption UI — muted provisional + solid finalized English, auto-scroll, <1 s.
 9. Wake lock — screen stays lit while listening.
