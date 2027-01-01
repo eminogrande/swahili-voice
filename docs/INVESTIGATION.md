@@ -116,8 +116,10 @@ Emin chose the **thin relay** over the native pipeline + `client-secrets` mint. 
 - Upstream `stt.transcript.final` carries `text` at the top level (probed live, 2026-01-01).
 - The master key never leaves the server; `verify.mjs` greps all of `public/` for it (0 hits).
 - `POST /mint` is intentionally unauthenticated: it is the app's own issuance endpoint and the browser has
-  no other credential. Anyone who can reach the relay can mint a token, so the relay must stay on
-  loopback or gain an origin/rate guard before issue #3 exposes it publicly (open decision for Emin).
+  no other credential. Issue #3 exposes the relay publicly behind Caddy HTTPS and adds an Origin/Referer
+  allowlist (`ALLOWED_ORIGINS`) plus a per-IP fixed-window rate limit (`RATE_LIMIT_MAX`,
+  `RATE_LIMIT_WINDOW_MS`) on `/mint` and `/tts`; disallowed origin → 403, over limit → 429. Proven live
+  through `https://swahili.178.105.82.203.sslip.io/` (see README).
 
 ## Reproduce
 
