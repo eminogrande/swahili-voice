@@ -9,6 +9,9 @@
 //   Start mic -> ~10 frames/s, every frame exactly 3200 bytes, English captions arrive
 //   Stop mic  -> tracks ended, chunk count frozen, socket closed 1000, no trailing frames
 // Red runs: double Start refused, denied permission shows a clear error, Test clip still works.
+// Issue #7: window.__latency proves liveness (first partial BEFORE the stream ends) for the
+// mic and the clip; a local fixture relay with a stalled upstream proves the page shows a
+// clear error (server/fake-upstream.mjs; no live service involved).
 //
 // Needs: google-chrome-stable on PATH (override CHROME_BIN), the `ws` dependency, a relay.
 // No new dependency. Scratch goes to MIC_SCRATCH (default: a temp dir).
@@ -19,6 +22,7 @@ import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { startFixtureRelay } from './fake-upstream.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const FRAME_SAMPLES = 1600;
@@ -27,12 +31,23 @@ const ORIGIN = new URL(HTTP).origin;
 const CHROME = process.env.CHROME_BIN || 'google-chrome-stable';
 const LISTEN_SECONDS = Number(process.env.MIC_SECONDS || 6);
 const FRAME_BYTES = 3200;
+// Issue #7 targets: first partial after first frame, final -> English.
+// firstPartialMs is ours + Soniox and stable: hard FAIL over target. enMs is the DeepSeek
+// hop alone (0.6-1.75 s observed): WARN over target, FAIL only at 2x.
+const FIRST_PARTIAL_TARGET_MS = 2500;
+const EN_TARGET_MS = 1500;
+const EN_HARD_MS = 2 * EN_TARGET_MS;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 
 function check(name, ok, detail) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
   if (!ok) failures++;
+}
+
+/** Target miss that is the provider's variance, not a regression: visible, not fatal. */
+function warn(name, ok, detail) {
+  console.log(`${ok ? 'PASS' : 'WARN'}  ${name}${detail ? ` — ${detail}` : ''}`);
 }
 
 // --- fake microphone ---------------------------------------------------------
@@ -162,7 +177,7 @@ async function launchChrome({ wav, profile, fakeUi }) {
 // Test-only probe: counts capture/socket construction so double-start and dangling
 // sockets are visible from outside the app. Injected by the harness, not app code.
 const PROBE = `
-window.__probe = { gum: 0, ctx: 0, ws: 0, tracks: [], ctxs: [], socks: [], gumErrors: [] };
+window.__probe = { gum: 0, ctx: 0, ws: 0, tracks: [], ctxs: [], socks: [], gumErrors: [], closes: [] };
 (() => {
   const md = navigator.mediaDevices;
   if (md && md.getUserMedia) {
@@ -187,7 +202,12 @@ window.__probe = { gum: 0, ctx: 0, ws: 0, tracks: [], ctxs: [], socks: [], gumEr
   }
   const OrigWS = window.WebSocket;
   window.WebSocket = class extends OrigWS {
-    constructor(...a) { super(...a); window.__probe.ws++; window.__probe.socks.push(this); }
+    constructor(...a) {
+      super(...a);
+      window.__probe.ws++;
+      window.__probe.socks.push(this);
+      this.addEventListener('close', (e) => window.__probe.closes.push({ code: e.code, reason: e.reason }));
+    }
   };
 })();
 `;
@@ -267,6 +287,41 @@ async function waitFor(page, expression, ms, label) {
 }
 
 const stats = (page) => evaluate(page, 'window.__micStats ? JSON.parse(JSON.stringify(window.__micStats)) : null');
+const latency = (page) => evaluate(page, 'window.__latency ? JSON.parse(JSON.stringify(window.__latency)) : null');
+const latencyLine = (page) => evaluate(page, 'document.getElementById("micstats").textContent');
+
+/** Issue #7: liveness + latency from window.__latency, for the mic path or the clip. */
+function latencyChecks(label, L, line) {
+  const brief = L
+       ? `first partial ${L.firstPartialMs} ms, sw final ${L.finalMs} ms, en +${L.enMs} ms, stream ${L.streamEndMs} ms, frames ${L.framesSent}, dropped ${L.droppedFrames}, live=${L.firstPartialBeforeStreamEnd}`
+    : 'no window.__latency';
+  console.log(`      __latency (${label}): ${brief}`);
+  console.log(`      diagnostics (${label}): "${line}"`);
+  check(
+    `liveness (${label}): first partial arrives BEFORE the stream ends`,
+    !!L && L.firstPartialBeforeStreamEnd === true && L.framesSent > 10,
+    brief,
+  );
+  check(
+    `latency (${label}): first partial <= ${FIRST_PARTIAL_TARGET_MS} ms, no dropped frames, relay.timing received`,
+    !!L &&
+      L.firstPartialMs != null && L.firstPartialMs <= FIRST_PARTIAL_TARGET_MS &&
+      L.droppedFrames === 0 &&
+      typeof L.relay?.rel?.first_partial_ms === 'number',
+    brief,
+  );
+  warn(
+    `latency (${label}): final -> English <= ${EN_TARGET_MS} ms target (FAIL above ${EN_HARD_MS} ms)`,
+    !!L && L.enMs != null && L.enMs <= EN_TARGET_MS,
+    L ? `${L.enMs} ms${L.enMs > EN_TARGET_MS ? ' (over target: LLM hop)' : ''}` : brief,
+  );
+  check(`latency (${label}): final -> English below ${EN_HARD_MS} ms (regression guard)`, !!L && L.enMs != null && L.enMs <= EN_HARD_MS, L ? `${L.enMs} ms` : brief);
+  check(
+    `diagnostics (${label}): latency readout on the diagnostics line`,
+    /first token \d\.\d\ds \(live\)/.test(line),
+    line,
+  );
+}
 // The shell is only ready once app.js has wired the click handlers (module scripts are deferred).
 const READY = `!!window.__probe && !!document.getElementById('mic') && !!document.getElementById('mic').onclick`;
 const statusText = (page) => evaluate(page, `document.getElementById('status').textContent`);
@@ -473,6 +528,7 @@ try {
   check('live: English caption from the fake mic through the relay', en.length > 0, JSON.stringify(en));
   const swLines = await evaluate(page, `Array.from(document.querySelectorAll('#captions .line .sw')).map(e => e.textContent)`);
   console.log(`      sw: ${JSON.stringify(swLines)}`);
+  latencyChecks('mic', await latency(page), await latencyLine(page));
 
   // --- Stop: no trailing chunks, tracks ended, clean close -------------------
   const beforeStop = await stats(page);
@@ -541,6 +597,10 @@ try {
     console.log(`      ${err.message}; status="${await statusText(page)}"`);
   }
   check('regression: Test clip still produces English after a mic session', clipEn.length > 0, JSON.stringify(clipEn));
+  latencyChecks('clip', await latency(page), await latencyLine(page));
+
+  // --- red run: stalled upstream (local fixture relay, page must show a clear error) ---
+  await runStalledUpstream({ wav, profile: join(scratch, 'profile-stalled'), scratchBase });
 
   const consoleErrors = errors.filter((e) => !/favicon|net::ERR_FAILED.*favicon/i.test(e));
   check('no page console errors', consoleErrors.length === 0, JSON.stringify(consoleErrors.slice(0, 5)));
@@ -618,6 +678,69 @@ async function runDeniedPermission({ wav, profile }) {
     } catch {}
     try {
       c?.child.kill('SIGKILL');
+    } catch {}
+  }
+}
+
+/**
+ * RED run (issue #7): mid-stream upstream failure. The page is loaded from a LOCAL
+ * fixture relay (server/fake-upstream.mjs) whose upstream accepts TCP and never
+ * completes the upgrade. Expected: the relay's 10 s handshake timeout surfaces as
+ * relay.error, the page shows a clear error status, and the socket closes 1011 with
+ * the reason. No live service is involved.
+ */
+async function runStalledUpstream({ wav, profile, scratchBase }) {
+  let fx = null;
+  let c = null;
+  let p = null;
+  try {
+    fx = await startFixtureRelay('stalled', { scratchBase });
+    c = await launchChrome({ wav, profile, fakeUi: true });
+    ({ page: p } = await newPage(c.browser, c.port));
+    await p.send('Page.navigate', { url: `${fx.url}/` });
+    await waitFor(p, READY, 20_000, 'stalled-run shell');
+    await click(p, 'mic');
+    await waitFor(p, `document.getElementById('mic').textContent.trim() === 'Stop mic'`, 20_000, 'mic listening on the fixture');
+    // The upstream never opens; the relay gives up after its 10 s handshake timeout.
+    const deadline = Date.now() + 14_000;
+    let text = '';
+    let isErr = false;
+    while (Date.now() < deadline) {
+      text = await statusText(p);
+      isErr = await evaluate(p, `document.getElementById('status').classList.contains('err')`);
+      if (/upstream/i.test(text)) break;
+      await sleep(250);
+    }
+    await sleep(500); // let the close event land
+    const closes = await evaluate(p, 'JSON.parse(JSON.stringify(__probe.closes))');
+    const st = await stats(p);
+    const lat = await latency(p);
+    console.log(`      stalled status: "${text}" err=${isErr}`);
+    console.log(`      stalled closes: ${JSON.stringify(closes)} · frames sent ${lat?.framesSent ?? st?.chunks}, dropped ${lat?.droppedFrames}`);
+    check(
+      'RED stalled upstream -> page shows a clear upstream error within the open timeout (+4 s)',
+      isErr && /upstream/i.test(text),
+      `"${text}"`,
+    );
+    check(
+      'RED stalled upstream -> socket closed 1011 with the upstream reason, mic released, button usable',
+      closes.some((x) => x.code === 1011 && /upstream/.test(x.reason)) &&
+        (await evaluate(p, `document.getElementById('mic').textContent.trim() === 'Start mic' && !document.getElementById('mic').disabled`)),
+      JSON.stringify(closes),
+    );
+  } catch (err) {
+    check('RED stalled upstream run completed', false, String(err.stack || err));
+  } finally {
+    try {
+      p?.close();
+      c?.browser.close();
+    } catch {}
+    try {
+      c?.child.kill('SIGKILL');
+    } catch {}
+    await sleep(300);
+    try {
+      await fx?.stop();
     } catch {}
   }
 }

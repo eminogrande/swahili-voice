@@ -81,6 +81,59 @@ API key/account** — we only have the AllModels key today.
 - Latency budget: STT partials are near-real-time; the LLM hop adds ~1 s per finalized sentence. Translate on
   **finalized** sentences (or stable partial chunks) to keep captions readable under ~1 s after each sentence ends.
 
+## Latency — where the time goes (issue #7)
+
+Measured 2027-01-01 on this VPS against the live relay and directly against AllModels.
+All numbers are **first audio frame sent → first `stt.transcript.partial`** (the clip is
+4.47 s; frames are 3200 B at 100 ms), and **final received → `translation.final` received**.
+Harness: `server/verify.mjs` (node client, cold + warm session), `server/verify-mic.mjs`
+(headless Chrome, fake mic = the clip looping, and the Test clip in the page), direct probe
+= scratch `ws` script with the key read at runtime. Full runs: the PR for issue #7.
+
+| Path | first partial (cold) | first partial (warm) | final → English |
+|---|---|---|---|
+| Direct `/v1/stt`, no relay (endpoint detection on, deflate off) | 1243–1292 ms | 1238–1301 ms | — |
+| Direct, endpoint detection **off** | 1292 ms | 1238 ms | — |
+| Direct, permessage-deflate **on** (what the relay used to negotiate) | 1244 ms | 1277–1299 ms | — |
+| Relay, node client (`verify.mjs`, live) | 1285–1472 ms | 1238–1289 ms | 605–1429 ms (relay `llm_ms` ≈ page `enMs`) |
+| Relay, fake mic in headless Chrome (`verify-mic.mjs`, live) | 1231–1481 ms | — | 566–1044 ms |
+| Relay, Test clip in the page (`verify-mic.mjs`, live) | 1294–1370 ms | — | 558–1752 ms |
+
+Before #7 the old relay measured the same (1472 / 1287 ms live): **the "5–6 s first token" was
+a measurement bug** — `verify.mjs` printed `Date.now() - t0` *after* `await done` (the English),
+so it reported total-to-English and labelled it "first partial".
+
+Attribution (from the relay's `relay.timing` record, live):
+- **client → relay:** 4–17 ms (`first_audio_in_ms`). The `/mint` round-trip (60–760 ms over
+  HTTPS/Caddy) happens before the socket opens and is not on the audio path.
+- **relay upstream open:** 240–500 ms (TLS + upgrade to `api.allmodels.io`). The first frame waits
+  exactly that long in `pending` (`upstream_queue_ms` 240–397 ms) and is flushed as a burst the
+  instant upstream opens. Cost on the first token: ≈ +50–200 ms cold vs direct. Warm ≈ direct.
+- **Soniox first token:** ≈ 1.0–1.2 s of audio before `"Hab"` (includes real-time pacing). Dominant,
+  provider-side, identical cold vs warm — there is no Soniox cold-start to fix.
+- **permessage-deflate:** `ws` **clients default to `perMessageDeflate: true`** (ws 8, `lib/websocket.js`
+  `initAsClient`), so the relay used to offer it and AllModels accepted (`ws.extensions ===
+  'permessage-deflate'`, probed). Every 3200 B PCM frame was zlib-deflated on the relay. No measurable
+  first-token effect (within noise above), but pure waste per frame; now off on both hops.
+- **`enable_endpoint_detection`:** no first-token effect; finals arrive on a pause without `commit` in
+  both modes (142 ms on / 123 ms off after speech end). Kept **on** (documented endpointing control).
+- **final → English:** entirely the DeepSeek call (relay adds ~0 ms: page `enMs` == relay `llm_ms`).
+  13 samples 0.57–1.75 s, median ≈ 1.1 s. Direct probe: 519–800 ms typical, `reasoning_effort: low`
+  changes nothing (59 vs 61 reasoning tokens of 78 — the model reasons before it answers), streaming
+  gives no earlier first token (TTFT ≈ total), `:nitro` variant 512–572 ms (same model).
+
+What was fixed (ours): deflate off, pending/upstream queues capped at 256 KiB (drops counted,
+logged, surfaced), `relay.timing` events + one `relay.timing` log line per session, `window.__latency`
+in the page, stalled upstream → `relay.error` + close 1011 with the reason.
+
+Proposed, **not** done (bills or changes behaviour):
+- Open the upstream socket at `/mint` time (overlap the 240–500 ms upstream open with the mint round-trip):
+  would cut the cold first token by ~0.2–0.5 s, but every mint would hold an idle Soniox session
+  (mints that never stream included). Needs Emin's call on cost.
+- English under 1 s: switch the hop to a non-reasoning fast model (61 of 78 output tokens are reasoning
+  today); `reasoning_effort`, streaming and `:nitro` do not help (measured). Model change = quality
+call, so proposed not implemented. Translating stable partials before the final would add LLM calls.
+
 ## Browser-safe auth (token mint) — important nuance
 
 - `POST /v1/realtime/client-secrets` (Bearer master key) returns a **single-use `client_secret` + direct

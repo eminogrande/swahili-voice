@@ -8,7 +8,8 @@
 //
 //   const handle = connect({ onEvent, onStatus });
 //   await handle.opened;            // resolves once the socket is open (or rejects)
-//   handle.send(frame);             // no-op unless the socket is OPEN
+//   handle.send(frame);             // true if it went on the wire; false if dropped/not open
+//   handle.droppedFrames;           // audio frames dropped by backpressure (issue #7)
 //   handle.close(1000, 'done');     // user stop: never triggers the re-mint
 //
 // onStatus(state, info): state is 'connecting' | 'open' | 'closed' | 'error'.
@@ -17,6 +18,10 @@
 // (socket error event) is always followed by 'closed'; a terminal one is not.
 export const AUTH_CLOSE_CODE = 4401;
 const MAX_ATTEMPTS = 2; // first open + exactly one re-mint
+// Issue #7 backpressure: a slow network must never grow an unbounded send queue.
+// 256 KiB ~= 80 frames = 8 s of audio. Audio frames are dropped past this; control
+// frames (JSON strings) are always sent, so a Stop can never be swallowed.
+export const MAX_BUFFERED_BYTES = 256 * 1024;
 
 export function connect({ onEvent, onStatus, mintUrl = '/mint', socketUrl, openTimeoutMs = 10_000 } = {}) {
   const base =
@@ -26,6 +31,7 @@ export function connect({ onEvent, onStatus, mintUrl = '/mint', socketUrl, openT
   let userClosed = false;
   let terminal = false;
   let openTimer = null;
+  let droppedFrames = 0;
   let resolveOpened;
   let rejectOpened;
   const opened = new Promise((resolve, reject) => {
@@ -124,8 +130,26 @@ export function connect({ onEvent, onStatus, mintUrl = '/mint', socketUrl, openT
       if (ws) return ws.readyState;
       return terminal || userClosed ? WebSocket.CLOSED : WebSocket.CONNECTING;
     },
+    /** Audio frames dropped because the socket was backed up (issue #7). */
+    get droppedFrames() {
+      return droppedFrames;
+    },
+    /** Bytes queued in the browser but not yet on the wire. */
+    get bufferedAmount() {
+      return ws?.bufferedAmount ?? 0;
+    },
+    /**
+     * Returns true when the frame went to the socket. Binary audio is dropped when
+     * bufferedAmount is over MAX_BUFFERED_BYTES; JSON control frames always go.
+     */
     send(frame) {
-      if (ws?.readyState === WebSocket.OPEN) ws.send(frame);
+      if (ws?.readyState !== WebSocket.OPEN) return false;
+      if (typeof frame !== 'string' && ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+        droppedFrames++;
+        return false;
+      }
+      ws.send(frame);
+      return true;
     },
     close(code = 1000, reason = 'client stop') {
       if (terminal || userClosed) return;

@@ -36,3 +36,18 @@ with the trigger that should bring them back.
   guard on the swahili site; keep it explicit so spoofed headers cannot change the rate-limit key.
 - **Relay restart invalidates in-flight tokens** (in-memory store; `RELAY_SECRET` only keeps signatures
   valid, not the used-flag). Fine for 60 s tokens, revisit if restarts become frequent.
+- **Diagnostics line mixes a stale mic counter with the clip's latency** — after a mic session
+  `window.__micStats` survives (Clear does not reset it, pre-#7), so the Test clip's latency readout is
+  appended to the old chunk line. Cosmetic; revisit with #8's caption/diagnostics UI.
+- **Relay → client JSON events are not backpressured** — only audio is dropped (issue #7). Transcript
+  events are a few hundred bytes each; revisit if a flood of partials ever backs up a slow phone.
+- **Cold first token pays the upstream open (240–500 ms) inside the session** — opening the upstream at
+  `/mint` would overlap it but holds an idle Soniox session per mint (bills). Proposed in
+  `docs/INVESTIGATION.md`; revisit only with Emin's go on cost.
+- **Final → English tail up to 1.75 s** is the DeepSeek hop (reasoning model; 61 of 78 output tokens are
+  reasoning). `reasoning_effort`, streaming and `:nitro` measured as no help; a non-reasoning model is a
+  quality call. Revisit when #8 wants sub-second English.
+- **Drop warn log fires every 50 dropped frames** (≈ once per 5 s of sustained drop). Bounded; revisit
+  only if journald gets noisy under a real slow network.
+- **`verify.mjs` enMs is WARN over 1.5 s, FAIL over 3 s** — the target is the provider's variance, not a
+  regression signal. Revisit if a tighter English SLA is agreed.
