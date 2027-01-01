@@ -43,8 +43,8 @@ check(
 );
 const swSrc = readFileSync(join(ROOT, 'public/sw.js'), 'utf8');
 check(
-  'offline: sw.js shell list includes /socket.js, cache at v7 (issue #10 shell)',
-  swSrc.includes("'/socket.js'") && swSrc.includes('swahili-live-shell-v7'),
+  'offline: sw.js shell list includes /socket.js, cache at v8 (issue #11 shell)',
+  swSrc.includes("'/socket.js'") && swSrc.includes('swahili-live-shell-v8'),
   swSrc.match(/const CACHE = '([^']+)'/)?.[1],
 );
 
@@ -396,16 +396,16 @@ try {
   await page.send('Page.reload');
   await waitFor(page, READY, 20_000, 'SW-controlled shell');
 
-  // --- (e, part 1) SW v7 controls the page and caches /socket.js -------------
+  // --- (e, part 1) SW v8 controls the page and caches /socket.js -------------
   const cacheInfo = await evaluate(page, `(async () => ({
     names: await caches.keys(),
-    shell: (await (await caches.open('swahili-live-shell-v7')).keys()).map(r => new URL(r.url).pathname),
+    shell: (await (await caches.open('swahili-live-shell-v8')).keys()).map(r => new URL(r.url).pathname),
     controlled: !!navigator.serviceWorker.controller,
   }))()`);
   check(
-    'SW v7 controls the page, older caches deleted, /socket.js precached',
+    'SW v8 controls the page, older caches deleted, /socket.js precached',
     cacheInfo.controlled &&
-      cacheInfo.names.includes('swahili-live-shell-v7') &&
+      cacheInfo.names.includes('swahili-live-shell-v8') &&
       !cacheInfo.names.some((n) => /-v[123456]$/.test(n)) &&
       cacheInfo.shell.includes('/socket.js'),
     JSON.stringify(cacheInfo.names),
@@ -536,7 +536,7 @@ try {
     connectType: await import('/socket.js').then((m) => typeof m.connect),
   }))()`);
   check(
-    '(e) offline reload: SW v7 serves the shell and /socket.js from cache',
+    '(e) offline reload: SW v8 serves the shell and /socket.js from cache',
     offlineProof.controlled && offlineProof.connectType === 'function',
     JSON.stringify(offlineProof),
   );

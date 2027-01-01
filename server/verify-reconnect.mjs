@@ -119,8 +119,8 @@ check(
     /upstream heartbeat timeout/.test(relaySrc),
 );
 check(
-  'offline: sw.js cache bumped to v7 and still precaches the changed shell files',
-  swSrc.includes('swahili-live-shell-v7') &&
+  'offline: sw.js cache bumped to v8 and still precaches the changed shell files',
+  swSrc.includes('swahili-live-shell-v8') &&
     ["'/app.js'", "'/index.html'", "'/style.css'", "'/socket.js'", "'/wakelock.js'"].every((f) => swSrc.includes(f)),
   swSrc.match(/const CACHE = '([^']+)'/)?.[1],
 );

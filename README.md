@@ -34,8 +34,9 @@ flowchart LR
 - `server/verify-captions.mjs` — caption UI proof harness (issue #8): truthful status phases, bounded DOM, auto-scroll yields, separated diagnostics, phone-width contrast; writes `docs/screenshots/captions-phone.png`.
 - `server/verify-wakelock.mjs` — wake-lock proof harness (issue #9): lock requested once on Start, re-acquired exactly once per hide → show while listening, released on Stop / clip end / Stop-while-hidden, duplicate guards, unsupported-engine no-op; real `visibilitychange` round-trips via a second tab.
 - `server/verify-reconnect.mjs` — network-recovery proof harness (issue #10): error badge + one-tap Reconnect, app-level ping/pong heartbeat, 95 s idle session, rapid Stop→Start / Reconnect one-socket invariant, invisible 4401 re-mint, and the relay heartbeat red runs.
+- `server/verify-tts.mjs` — voice-out proof harness (issue #11): Muted-by-default, real sequential TTS playback (`play`/`ended`, duration > 0, audio/mpeg > 1 KB), the mic echo gate (wire frames frozen during playback, risen after the 300 ms tail), no echo loop, toggle-off drain, forced 429 / network-failure red runs and back-to-back ordering.
 - `server/fake-upstream.mjs` — test-only fixture for the #7/#10 red runs: a scratch copy of the relay pointed at a local fake AllModels socket (slow / stalled / no-pong / counting upstream). Never touches the live service.
-- `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `wakelock.js` screen wake lock, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
+- `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `wakelock.js` screen wake lock, `voiceout.js` TTS queue/playback, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
 - `docs/WORKERS.md` — how workers pick up and run the issue backlog.
@@ -107,8 +108,8 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 - `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `socket.js`, `audio.js`,
   `style.css`, `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network
   and never intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker`
-  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v7` (bumped in issue #10 for the error badge +
-  Reconnect in `app.js`/`index.html`/`style.css`; v6 was issue #9, v5 issue #8, v4 issue #7, v3 issue #6). An installed client picks the new shell up on its
+  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v8` (bumped in issue #11 for the Mute/Speak toggle +
+  `voiceout.js`; v7 was issue #10, v6 issue #9, v5 issue #8, v4 issue #7, v3 issue #6). An installed client picks the new shell up on its
   next load (the script is re-fetched; the old cache is deleted on activate).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
@@ -135,7 +136,7 @@ flowchart LR
 - `GET /stt?token=…` (WebSocket): accepted only for a live unused token (else close **4401**; no token =
   HTTP **401**). Pipes binary 3200-byte PCM frames upstream, forwards `stt.*` events, and on each
   `stt.transcript.final` calls the LLM and emits `{"type":"translation.final","sw","en"}`.
-- `POST /tts {text}` → `audio/mpeg` (issue #11 will use it).
+- `POST /tts {text}` → `audio/mpeg` (used by the client's Speak toggle, issue #11).
 - Binds **127.0.0.1** only; fronted by Caddy over public HTTPS (see above).
 - The relay secret is random per boot unless `RELAY_SECRET` is set (tokens then survive restarts).
 - **Backpressure (issue #7):** audio frames are dropped, never queued without bound — the pending
@@ -352,6 +353,51 @@ The error state at phone width (390×844) is written by the harness to
 
 ![Error badge and one-tap Reconnect at phone width](docs/screenshots/reconnect-error-phone.png)
 
+### Voice out (issue #11)
+
+`public/voiceout.js` + the Mute/Speak toggle in `public/app.js`/`index.html`/`style.css`. Optional spoken
+English, **default Muted** — nothing is fetched or played until the user turns Speak on.
+
+- **Toggle** (`#voice`, beside Start mic / Test clip): `Muted` ⇄ `Speak` (`aria-pressed`). While audio
+  plays, a small indicator (`#voicestate`) shows `speaking · queue N`. The toggle click is the user
+  gesture: `voiceout.js` plays a 50 ms silent WAV on the SAME `HTMLAudioElement` the real items use,
+  so every later async `play()` is autoplay-safe (iOS Safari unlocks per element, not per page).
+- **Playback engine:** one reused `HTMLAudioElement` fed with `blob:` URLs from `POST /tts {text}`
+  (mp3). The browser decodes the mp3 and gives real `play`/`ended` events and `duration` with no Web
+  Audio graph to build. Every `translation.final.en` is queued while Speak is on and played
+  **sequentially** — one pump loop, the next item starts only after the previous `ended`.
+- **Echo-loop guard (must-have):** while an item plays **and for 300 ms after it ends**, mic *frames*
+  are gated off in the send site (`onMicFrame` → `voiceOut.isSpeaking()`); the tracks stay live and
+  dropped frames are counted (`window.__voice.droppedForSpeaking`). The status reads
+  `speaking — mic paused`. The speaker output therefore never reaches the mic → STT → TTS path.
+  **MVP trade-off: speech spoken during playback is intentionally dropped** (the mic is deaf while
+  the phone speaks). `echoCancellation:true` alone was rejected: it is engine/room-dependent and
+  cannot *prove* the loop is closed; the frame gate is observable on the wire.
+- **Toggle OFF** stops fetching new items and lets the current one finish. **Session end**
+  (`sessionEnded()`) drops the queue and cuts the current item, so no stale audio can gate a new
+  session. TTS errors (429/502/network) surface via `showError` and skip the sentence — they never
+  stop captions or the mic session.
+- Counters for the harness / a phone with no console: `window.__voice = {supported, enabled, queue,
+  playing, speaking, fetched, played, ended, errors, droppedForSpeaking, tailMs, events}` (bounded
+  event log of `fetch`/`play`/`ended`/`error`).
+
+Proven (`server/verify-tts.mjs`, headless Chrome, fake mic, live HTTPS): default Muted lands a full
+sentence with **zero** `/tts` fetches; Speak on → every finalized English sentence is fetched
+(`200 audio/mpeg`, > 1 KB, ID3 mp3 magic) and really played (`play` + `ended`, duration > 0),
+strictly sequential (0 overlaps over 4 pairs, arrival order preserved); the mic wire-frame counter
+is **frozen during playback** (0 frames in every play→ended window) and **rises again after the
+300 ms tail**, with `speaking — mic paused` shown meanwhile and tracks still live; **no echo loop**
+(played == finalized English received while Speak was on, no extras; zero mic audio on the wire
+during playback means the TTS voice physically cannot be transcribed; Swahili finals keep the
+fake-mic cadence); toggle OFF mid-play → no further `/tts` fetches, the current item finishes,
+captions keep landing; **RED** forced `/tts` 429 and a forced network failure → `showError` red,
+session stays live, mic + captions continue, next sentence plays after recovery; **RED** two
+finals dispatched back-to-back → played in order, never overlapped.
+
+**Unverified (human phone test):** real speaker + mic acoustics on a phone — feedback/echo in a real
+room, and whether 300 ms is enough tail for a loud speaker. Headless Chrome has no speaker; the gate
+is proven at the wire level instead. Also unverified: iOS Safari autoplay unlock on a real device.
+
 ### Verify (offline + live)
 
 ```bash
@@ -447,6 +493,19 @@ audio still forwarded, upstream protocol pings) and a **no-pong** fake upstream 
 preceding `relay.error`. Writes `docs/screenshots/reconnect-error-phone.png` (`RECONNECT_SHOT` to redirect).
 Safe to run twice (`RECONNECT_SCRATCH` to place scratch on the volume).
 
+Voice out (issue #11), ~2 min, needs `google-chrome-stable` on PATH:
+
+```bash
+node server/verify-tts.mjs   # live HTTPS relay (PUBLIC_URL=… for a local one)
+```
+
+Offline first: `voiceout.js` is a plain module (default muted, one sequential pump, 300 ms tail),
+`app.js` gates mic frames while speaking and stops voice at session end, `index.html` ships the
+Muted-by-default toggle, `sw.js` is v8 with `/voiceout.js`. Then a node-side `POST /tts` proof
+(audio/mpeg, > 1 KB, mp3 magic) and headless Chrome (fake mic) drives every check and red run listed
+in the Voice out section above, observing the wire (binary `/stt` frames, received JSON events, every
+`POST /tts`) rather than only the page. Safe to run twice (`TTS_SCRATCH` to place scratch on the volume).
+
 ## Build checklist (GitHub issues, one at a time)
 
 1. Verify API path — **done** (see INVESTIGATION; decision: AllModels 2-hop).
@@ -459,7 +518,7 @@ Safe to run twice (`RECONNECT_SCRATCH` to place scratch on the volume).
 8. Live caption UI — done (#8): truthful status phases, readable dark/light captions, capped DOM, auto-scroll that yields, separated diagnostics; phone reading test pending.
 9. Wake lock — done (#9): Screen Wake Lock on Start (mic + clip), released on Stop/close, re-acquired once per return; no-op where unsupported; phone screen-on test pending.
 10. Network recovery — done (#10): Connecting/Live/Error badge, one-tap Reconnect, app-level heartbeat + upstream keepalive, one-socket generation guard, invisible 4401 re-mint; phone airplane-mode test pending.
-11. Optional voice out — Mute/Speak toggle, TTS, no mic echo loop.
+11. Optional voice out — done (#11): Mute/Speak toggle (default Muted), sequential TTS of finalized English, mic frame gate during playback + 300 ms tail (no echo loop); phone speaker/mic acoustics test pending.
 12. App wrapper ready — plain JS modules, static build, Capacitor-ready.
 
 ## Secrets

@@ -5,7 +5,8 @@
 // v5 (issue #8): ships the caption UI app.js + style.css (status phases, bounded DOM).
 // v6 (issue #9): adds /wakelock.js and ships the app.js that acquires it per session.
 // v7 (issue #10): ships the error phase + badge + Reconnect (app.js, index.html, style.css).
-const CACHE = 'swahili-live-shell-v7';
+// v8 (issue #11): adds /voiceout.js and ships the Mute/Speak toggle + echo-gated app.js.
+const CACHE = 'swahili-live-shell-v8';
 const SHELL = [
   '/',
   '/index.html',
@@ -13,6 +14,7 @@ const SHELL = [
   '/socket.js',
   '/audio.js',
   '/wakelock.js',
+  '/voiceout.js',
   '/style.css',
   '/pcm-worklet.js',
   '/manifest.webmanifest',
