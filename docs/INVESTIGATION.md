@@ -1,0 +1,87 @@
+# Investigation — Swahili → English live translation route
+
+Date: probe run on this VPS. Key: AllModels master key at
+`/root/.local/share/allmodels-io/api_key` (never printed; referenced as `$KEY`).
+Base URL: `https://api.allmodels.io` — auth `Authorization: Bearer $KEY`.
+
+## Catch (confirmed)
+
+**The AllModels Soniox route does NOT expose native translation.** Verified three ways:
+
+1. **Model catalog** `GET /v1/models` → `soniox/stt-rt-v6` streaming `portableOptions`:
+   `commit_strategy, turn_detection, include_timestamps, keyterms, context, diarization,
+   silence_duration_ms, turn_timeout_ms`. No `translation`, no `target_language`, no `language_hints`
+   at the portable layer.
+2. **OpenAPI schema** `https://api.allmodels.io/openapi.yaml` → `SonioxSttOptions` (lines ~1070–1112):
+   `audio_format, sample_rate, num_channels, language_hints, context, enable_endpoint_detection,
+   enable_speaker_diarization, commit_strategy, vad_silence_threshold_secs, min_silence_duration_ms,
+   keyterms`. **No translation field.**
+3. **Live WebSocket probes** (`wss://api.allmodels.io/v1/stt`):
+   - `provider_options[translation][type]=one_way&provider_options[translation][target_language]=en`
+     → **HTTP 400** `unknown_stt_parameter`: "Provider-native parameters must use provider_options[<name>]."
+   - Flat `provider_options[translation]={"type":"one_way","target_language":"en"}` (URL-encoded)
+     → socket **opens**, streams Swahili tokens, but **zero translation tokens** returned.
+     The option is accepted by the router (`additionalProperties`) and **silently dropped** — not forwarded to Soniox.
+
+Conclusion: 1-hop native translation is **not reachable through AllModels**.
+
+## What DOES work on AllModels (proof)
+
+### Live Swahili STT (normalized events)
+```
+wss://api.allmodels.io/v1/stt?model=soniox/stt-rt-v6&audio_format=pcm_16000&language=sw&provider_options[enable_endpoint_detection]=true
+```
+- Send raw mono s16le 16 kHz PCM, 3200-byte (100 ms) binary frames.
+- Events: `stt.session.started`, `stt.transcript.partial` (word-by-word: "Hab" → "Habari" → "Habari yako?" …),
+  `stt.transcript.final`.
+- Result on a 4.23 s Swahili clip: final = `Habari yako? Ninataka kwenda sokoni leo kununua matunda.` (exact).
+- First token ≈ 1.6 s after start (includes real-time audio pacing); connect ≈ 0.3 s.
+- Controls: `stt.audio.commit`, `stt.audio.clear`, `stt.session.close`.
+- Note: `interim_results=true` is **rejected** for soniox (`unsupported_stt_option`); partials are on by default.
+
+### File STT (HTTP, OpenAI-compat)
+```
+POST /oai/audio/transcriptions  (multipart: file, model=soniox/stt-async-v6, language=sw, response_format=verbose_json)
+```
+→ `{"language":"sw","text":"Habari yako? Ninataka kwenda sokoni leo kununua matunda.", words:[…timestamps…]}`
+in ≈ 2.9 s for 4.23 s audio.
+
+### Fast LLM translation (2nd hop)
+```
+POST /oai/chat/completions
+{"model":"deepseek/deepseek-v4.1-flash-ultrafast","messages":[{system:"Translate Swahili to English. Output only English."},{user:"<swahili>"}],"temperature":0}
+```
+→ English in ≈ 1.1 s for a short sentence. **Caveat:** this is a reasoning model
+(`reasoning_tokens: 52` on a 60-token cap) — set a generous `max_tokens` and/or low reasoning effort,
+or pick a non-reasoning fast model, so the translation is not truncated.
+Other fast options in catalog: `deepseek/deepseek-v4.1-flash-ultrafast:nitro`, `z-ai/glm-5.3-flash-abliterated:nitro`,
+`qwen/qwen4-35b-a3b-abliterated:nitro`.
+
+### TTS voice-out (Task 11)
+```
+POST /oai/audio/speech  {"model":"soniox/tts-rt-v2","voice":"Adrian","input":"<english>"}
+```
+→ mp3 (44.1 kHz mono). Soniox TTS speaks Swahili too (used to generate the test clip).
+Streaming TTS: `GET /v1/tts` WebSocket. OpenAI-compat TTS takes complete text per request.
+
+## Soniox direct (the 1-hop alternative)
+
+Soniox native real-time STT **translation** streams transcript + translation tokens over one WebSocket,
+tagged `translation_status: original|translation`, mid-sentence (docs:
+https://soniox.com/docs/stt/rt/real-time-translation). Lowest latency, but requires a **separate Soniox
+API key/account** — we only have the AllModels key today.
+
+## Decision
+
+**Build the 2-hop path on AllModels now: `soniox/stt-rt-v6` live STT → fast LLM translation, one billing account.**
+- Works today with the key we hold; no second vendor account needed.
+- Keep the audio-capture + WebSocket + caption layer **provider-agnostic** (plain JS modules) so swapping in
+  **Soniox direct 1-hop** later is a config/endpoint change, not a rewrite — do this if/when a Soniox key is provided
+  and lower latency is worth the second account.
+- Latency budget: STT partials are near-real-time; the LLM hop adds ~1 s per finalized sentence. Translate on
+  **finalized** sentences (or stable partial chunks) to keep captions readable under ~1 s after each sentence ends.
+
+## Reproduce
+
+Scratch probe lived at `/mnt/HC_Volume_107808644/scratch/swahili-probe` (ws + ffmpeg). Test clip generated via
+Soniox TTS, converted `ffmpeg -i sw.mp3 -ar 16000 -ac 1 -c:a pcm_s16le sw16.wav`. No secrets are stored in this repo.
