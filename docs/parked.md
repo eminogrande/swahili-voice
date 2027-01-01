@@ -22,8 +22,6 @@ with the trigger that should bring them back.
 - **Stop discards the trailing partial frame** (up to 99 ms) and sends `stt.session.close` without
   `stt.audio.commit` — exact 3200-byte frames were the requirement. Revisit in #8 if the last words
   of an utterance get lost.
-- **Mic button stays enabled during a clip run** (clicking it shows "test clip is running") and the
-  `#micstats` line is not cleared by **Clear**. Cosmetic; revisit with #8's caption UI.
 - **Service worker cache is cache-first with a fixed cache name** (currently `swahili-live-shell-v3`)
   — shell changes need `CACHE` bumped in `public/sw.js` or installed clients keep the old shell.
   Revisit when the shell changes often or move to stale-while-revalidate if approved.
@@ -36,9 +34,6 @@ with the trigger that should bring them back.
   guard on the swahili site; keep it explicit so spoofed headers cannot change the rate-limit key.
 - **Relay restart invalidates in-flight tokens** (in-memory store; `RELAY_SECRET` only keeps signatures
   valid, not the used-flag). Fine for 60 s tokens, revisit if restarts become frequent.
-- **Diagnostics line mixes a stale mic counter with the clip's latency** — after a mic session
-  `window.__micStats` survives (Clear does not reset it, pre-#7), so the Test clip's latency readout is
-  appended to the old chunk line. Cosmetic; revisit with #8's caption/diagnostics UI.
 - **Relay → client JSON events are not backpressured** — only audio is dropped (issue #7). Transcript
   events are a few hundred bytes each; revisit if a flood of partials ever backs up a slow phone.
 - **Cold first token pays the upstream open (240–500 ms) inside the session** — opening the upstream at
@@ -51,3 +46,15 @@ with the trigger that should bring them back.
   only if journald gets noisy under a real slow network.
 - **`verify.mjs` enMs is WARN over 1.5 s, FAIL over 3 s** — the target is the provider's variance, not a
   regression signal. Revisit if a tighter English SLA is agreed.
+- **Idle status carries the close reason** (`idle — socket closed (1000 upstream 1000
+  client_requested_close)`) — truthful but long on a phone; the harnesses match `socket closed (1000`.
+  Revisit if a human finds it noisy; a short `idle — stopped` plus the reason on the diagnostics line
+  would do.
+- **Status text re-writes once per second while listening** (chunk rate) even when the text is
+  unchanged — `textContent =` replaces the text node each time. Harmless (one node); revisit only if a
+  screen reader complains (`#status` has no `aria-live`, by design so far).
+- **An installed PWA keeps the old shell until its next load** — the cache name bump (`v5`) installs
+  and activates on the next navigation, but the already-open page keeps its old `app.js`/`style.css`
+  until reloaded. Revisit in #10 (status badge / reconnect) if a "new version" prompt is wanted.
+- **No "jump to latest" affordance** when the reader is scrolled up and auto-scroll has yielded — the
+  newest line simply arrives off-screen. Propose for a later UI issue (needs Emin's go).
