@@ -1,0 +1,16 @@
+{
+  "name": "swahili-voice",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Swahili Live — phone web app, live Swahili captions auto-translated to English.",
+  "scripts": {
+    "start": "node server/relay.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

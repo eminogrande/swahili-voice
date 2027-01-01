@@ -97,8 +97,27 @@ API key/account** — we only have the AllModels key today.
 (stt=`soniox/stt-rt-v6`, tts=`soniox/tts-rt-v2`, upstream=our translation server) + `client-secrets` mint.
 The LLM translation hop lives in our `upstream` server. This needs a small always-on WS upstream, not just a
 serverless mint. Alternative: a thin relay holding the master key that proxies `/v1/stt` and does the LLM hop,
-with our own short-lived token. **Decision point for issue 2 — worker verifies the pipeline mint live and proposes;
-Emin approves before building.** Must-have either way: master key never reaches the browser.
+with our own short-lived token.
+
+## Decision for issue 2 — thin relay (approved, built)
+
+Emin chose the **thin relay** over the native pipeline + `client-secrets` mint. The pipeline path was
+**not** built or verified live; the relay is built in `server/relay.mjs`.
+
+- `POST /mint` → `{token, expires_at}`: HMAC-signed, single-use, 60 s TTL, held in memory.
+- `GET /stt?token=…` (WebSocket): rejected with close **4401** if the token is missing/expired/used/forged
+  (no token at all → HTTP 401). Accepted → opens `/v1/stt` with `Authorization: Bearer <master key>`,
+  pipes client 3200-byte PCM frames up and `stt.*` events down, and on every `stt.transcript.final` calls
+  the LLM and emits `{"type":"translation.final","sw":…,"en":…}`.
+- `POST /tts {text}` → `audio/mpeg`.
+- Live proof (`PORT=8801 node server/verify.mjs`, all PASS): clip final
+  `Habari yako? Ninataka kwenda sokoni leo kununua matunda.` → `How are you? I want to go to the market today to buy fruit.`
+  Red runs: reused/expired/forged token → 4401, no token → HTTP 401.
+- Upstream `stt.transcript.final` carries `text` at the top level (probed live, 2026-01-01).
+- The master key never leaves the server; `verify.mjs` greps all of `public/` for it (0 hits).
+- `POST /mint` is intentionally unauthenticated: it is the app's own issuance endpoint and the browser has
+  no other credential. Anyone who can reach the relay can mint a token, so the relay must stay on
+  loopback or gain an origin/rate guard before issue #3 exposes it publicly (open decision for Emin).
 
 ## Reproduce
 

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Swahili Live — relay test</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Swahili Live</h1>
+      <p class="sub">Issue #2 harness — relay token mint → live Swahili STT → English</p>
+    </header>
+
+    <div class="controls">
+      <button id="clip">Test clip</button>
+      <button id="mic">Start mic</button>
+      <button id="clear" class="ghost">Clear</button>
+    </div>
+
+    <p id="status" class="status">idle</p>
+
+    <main id="captions" aria-live="polite">
+      <p class="hint">Press <strong>Test clip</strong> to stream a bundled Swahili clip through the relay. No mic needed.</p>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
