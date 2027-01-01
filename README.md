@@ -28,9 +28,10 @@ flowchart LR
 ## Layout
 
 - `server/relay.mjs` — thin relay: token mint, `/stt` WebSocket bridge, `/tts` proxy, static files, origin/rate guard.
-- `server/verify.mjs` — proof harness (`node server/verify.mjs` local or `PUBLIC_URL=https://… node server/verify.mjs`), safe to run repeatedly.
-- `server/verify-mic.mjs` — mic proof harness (issue #5): offline worklet maths + headless Chrome with a fake microphone, safe to run repeatedly.
+- `server/verify.mjs` — proof harness (issues #2/#3/#7; default target is the live relay, `PORT=<n>` for a local one), safe to run repeatedly.
+- `server/verify-mic.mjs` — mic proof harness (issue #5, #7): offline worklet maths + headless Chrome with a fake microphone, latency/liveness, safe to run repeatedly.
 - `server/verify-socket.mjs` — socket proof harness (issue #6): clip/mic auth, 4401 re-mint red runs, zero-gain sink, offline service-worker shell.
+- `server/fake-upstream.mjs` — test-only fixture for the #7 red runs: a scratch copy of the relay pointed at a local fake AllModels socket (slow / stalled upstream). Never touches the live service.
 - `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
@@ -102,8 +103,8 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 - `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `socket.js`, `audio.js`,
   `style.css`, `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network
   and never intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker`
-  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v3` (bumped in issue #6 so
-  installed clients pick up `socket.js` and the refactored `app.js` + `audio.js`).
+  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v4` (bumped in issue #7 for the
+  latency-instrumented `app.js` + `socket.js`; v3 was issue #6).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
 - Proven: manifest + icons served 200 with correct types, SW registers/controls page, Test clip still
@@ -132,6 +133,39 @@ flowchart LR
 - `POST /tts {text}` → `audio/mpeg` (issue #11 will use it).
 - Binds **127.0.0.1** only; fronted by Caddy over public HTTPS (see above).
 - The relay secret is random per boot unless `RELAY_SECRET` is set (tokens then survive restarts).
+- **Backpressure (issue #7):** audio frames are dropped, never queued without bound — the pending
+  queue while the upstream connects and the upstream socket's send buffer are each capped at 256 KiB
+  (`dropped_pending` / `dropped_upstream`, counted and logged). A stalled upstream surfaces as
+  `relay.error` then close **1011** with the reason; a backed-up upstream is terminated, not waited on.
+- `permessage-deflate` is off on both hops (the `ws` client default is on; PCM frames gained nothing
+  from zlib).
+
+### Streaming latency & liveness (issue #7)
+
+The relay keeps one timing record per session — `client_open, upstream_open, first_audio_in,
+first_partial_out, final_out, translation_out` (epoch ms + relative spans) — logs **one
+`relay.timing {json}` line per session** (journald), and sends `{type:'relay.timing', phase:
+'first_partial' | 'translation', t, rel, frames}` to the client at those two moments. The page
+exposes `window.__latency = {firstPartialMs, finalMs, enMs, streamEndMs, firstPartialBeforeStreamEnd,
+droppedFrames, framesSent, relay}` measured at the send/receive sites (first **frame sent** → first
+partial; final → `translation.final`), and shows a compact readout in the diagnostics line.
+
+Measured live (details and the full table in `docs/INVESTIGATION.md`, section *Latency*):
+
+| | first partial | final → English |
+|---|---|---|
+| direct, no relay | 1.24–1.31 s | — |
+| relay, node client (cold / warm) | 1.29–1.47 s / 1.24–1.29 s | 0.6–1.43 s |
+| relay, fake mic in headless Chrome | 1.23–1.48 s | 0.57–1.04 s |
+
+Target: first partial ≤ 2.5 s (met with ~1 s margin), final → English ≤ 1.5 s (met in most samples;
+the DeepSeek hop alone varies 0.57–1.75 s — relay adds ~0 ms). The first partial lands **before
+the 4.5 s clip has finished streaming** in every run (asserted in both harnesses). The earlier
+"5–6 s first token" was a measurement bug in `verify.mjs` (printed after the English arrived).
+
+The browser socket (`socket.js`) drops audio frames when `bufferedAmount` exceeds 256 KiB
+(`handle.droppedFrames`, `MAX_BUFFERED_BYTES`); JSON control frames always go so a Stop can never be
+swallowed. Unverified (human): real phone / iOS Safari on cellular.
 
 ### Socket module (issue #6)
 
@@ -140,7 +174,8 @@ flowchart LR
 ```js
 const handle = connect({ onEvent, onStatus });
 await handle.opened;        // resolves once the socket is open, rejects on terminal failure
-handle.send(frame);         // no-op unless OPEN
+handle.send(frame);         // true if it went to the socket; false if not open or dropped (issue #7)
+handle.droppedFrames;       // audio frames dropped by backpressure (issue #7)
 handle.close(1000, 'done'); // user stop: never triggers the re-mint
 ```
 
@@ -156,7 +191,7 @@ handle.close(1000, 'done'); // user stop: never triggers the re-mint
 Proven (`server/verify-socket.mjs`, live HTTPS): clip and mic each open with one mint, one socket,
 zero 4401s and close 1000; RED stale/used token → exactly one re-mint → open → English arrives;
 RED forced double-4401 → terminal `error` with code 4401, `attempts == 2`, no new socket or mint
-within 10 s; SW v3 controls the page and serves the shell incl. `/socket.js` on an **offline reload**.
+within 10 s; SW v4 controls the page and serves the shell incl. `/socket.js` on an **offline reload**.
 
 ### Mic capture (issue #5)
 
@@ -196,15 +231,24 @@ the graph through the zero-gain sink (the chain and gain 0 are machine-verified 
 ### Verify (offline + live)
 
 ```bash
-node server/verify.mjs                                              # local relay on PORT (default 8787)
-PUBLIC_URL=https://swahili.178.105.82.203.sslip.io node server/verify.mjs   # public HTTPS relay
+node server/verify.mjs                                              # LIVE relay (default since #7)
+PORT=8899 node server/verify.mjs                                   # local relay on that port
+PUBLIC_URL=https://swahili.178.105.82.203.sslip.io node server/verify.mjs
 ```
 
-Covers ~125 s: master-key absence in `public/`, mint, clip stream to English, reused/no-token/forged/
-expired token red runs, disallowed/missing origin → 403 on `/mint` + `/tts`, and burst past the
-per-IP limit → 429 on `/mint` + `/tts`. Safe to run twice (waits out TTL and rate window).
+Starts with a preflight: if `POST /mint` does not answer like our relay it **refuses with a clear
+message** (on this box `127.0.0.1:8787` is a different service that returns 405). Covers ~150 s:
+master-key absence in `public/`, mint, the clip streamed **cold then warm** with the #7 liveness and
+latency assertions (`firstPartialBeforeStreamEnd`, first partial ≤ 2.5 s, final → English vs the
+1.5 s target, `relay.timing` events, no drops), reused/no-token/forged/expired token red runs,
+disallowed/missing origin → 403 on `/mint` + `/tts`, burst past the per-IP limit → 429 on both, and
+the #7 red runs: a **slow consumer** on the browser socket (real `socket.js` in Node with a stub
+socket that drains slowly → audio dropped and counted, control frames still sent, nothing queued past
+the limit) and a **local fixture relay** (`server/fake-upstream.mjs`) against a slow upstream (drops
+counted, peak queue ≤ 256 KiB + 1 frame) and a stalled upstream (`relay.error` + close 1011 within
+the 10 s open timeout; pending queue capped). Safe to run twice (waits out TTL and rate window).
 
-Mic capture (issue #5), ~60 s, needs `google-chrome-stable` on PATH:
+Mic capture (issue #5, #7), ~90 s, needs `google-chrome-stable` on PATH:
 
 ```bash
 node server/verify-mic.mjs                                                   # live HTTPS relay
@@ -218,8 +262,10 @@ bundled clip wrapped in a WAV header, generated in scratch) drives the real page
 the binary frames **on the wire**, not just in the page. Red runs: double Start refused (one
 `getUserMedia`, one `AudioContext`, one socket), denied permission → clear error and no context or
 socket, Stop freezes the chunk count. Also re-checks restart-after-Stop, the service-worker-controlled
-load, and that **Test clip** still produces English afterwards. Safe to run twice: fresh Chrome
-profile, fresh token, scratch deleted on exit (`MIC_SCRATCH` to place it on the volume).
+load, and that **Test clip** still produces English afterwards. Issue #7 adds `window.__latency`
+liveness/latency checks for the mic and the clip and a red run against a **local fixture relay** with
+a stalled upstream: the page must show a clear upstream error and close 1011. Safe to run twice:
+fresh Chrome profile, fresh token, scratch deleted on exit (`MIC_SCRATCH` to place it on the volume).
 
 Socket module (issue #6), ~2 min, needs `google-chrome-stable` on PATH:
 
@@ -228,7 +274,7 @@ node server/verify-socket.mjs                                                # l
 PUBLIC_URL=http://127.0.0.1:8899 node server/verify-socket.mjs               # local relay
 ```
 
-Offline first: `socket.js` has no DOM references and `sw.js` precaches it as v3. Then headless
+Offline first: `socket.js` has no DOM references and `sw.js` precaches it as v4. Then headless
 Chrome (fake mic) checks clip + mic auth (one mint, one socket, no 4401, close 1000), the
 zero-gain sink chain, the stale-token and double-4401 red runs above, and an offline reload served
 by the service worker. Safe to run twice (`SOCKET_SCRATCH` to place scratch on the volume).
@@ -241,7 +287,7 @@ by the service worker. Safe to run twice (`SOCKET_SCRATCH` to place scratch on t
 4. PWA shell — done (#4): manifest, icons, service worker, iOS meta; phone install test pending.
 5. Mic capture — done (#5): Start/Stop, 16 kHz mono s16le, exact 3200-byte frames; phone mic test pending.
 6. Socket connect — done (#6): `socket.js`, one transparent 4401 re-mint, zero-gain worklet sink; phone test pending.
-7. Stream audio — 100 ms PCM chunks, live tokens back.
+7. Stream audio — done (#7): piping proven live; first partial 1.2–1.5 s after the first frame (before the clip ends), final → English 0.6–1.75 s; backpressure + timing instrumentation; phone test pending.
 8. Live caption UI — muted provisional + solid finalized English, auto-scroll, <1 s.
 9. Wake lock — screen stays lit while listening.
 10. Network recovery — status badge + one-tap reconnect.

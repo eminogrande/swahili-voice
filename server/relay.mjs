@@ -41,6 +41,11 @@ const TOKEN_TTL_MS = 60_000;
 const SECRET = process.env.RELAY_SECRET || randomBytes(32).toString('hex');
 const PUBLIC_DIR = fileURLToPath(new URL('../public', import.meta.url));
 const CONTROL_TYPES = new Set(['stt.audio.commit', 'stt.audio.clear', 'stt.session.close']);
+// Issue #7 backpressure: audio is dropped, never queued without bound. 256 KiB is
+// ~80 frames = 8 s of audio, far more than any live jitter needs. Constants, not knobs.
+const UPSTREAM_BUFFER_LIMIT = 256 * 1024;
+const PENDING_LIMIT = 256 * 1024;
+let sessionSeq = 0;
 
 // --- master key (never logged, never sent to a client) -----------------------
 let MASTER_KEY = '';
@@ -283,7 +288,9 @@ const server = createServer(async (req, res) => {
 });
 
 // --- WebSocket bridge --------------------------------------------------------
-const wss = new WebSocketServer({ noServer: true });
+// perMessageDeflate is off on both hops: PCM frames are incompressible-ish and zlib
+// per 100 ms frame only burns CPU and adds a flush stall. (ws CLIENTS default to true.)
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -311,9 +318,23 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 function bridge(client) {
+  const session = `s${++sessionSeq}`;
+  // Issue #7: one timing record per session. Epoch ms; `rel` derives the spans.
+  const t = {
+    client_open: Date.now(),
+    upstream_open: null,
+    first_audio_in: null,
+    first_partial_out: null,
+    final_out: null,
+    translation_out: null,
+  };
+  const frames = { in: 0, up: 0, dropped_upstream: 0, dropped_pending: 0, peak_upstream_buffered: 0 };
+  let pendingBytes = 0;
+  let logged = false;
   const upstream = new WebSocket(STT_URL, {
     headers: { Authorization: `Bearer ${MASTER_KEY}` },
     handshakeTimeout: 10_000,
+    perMessageDeflate: false,
   });
   const pending = [];
   let upstreamOpen = false;
@@ -323,22 +344,80 @@ function bridge(client) {
   const send = (obj) => {
     if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(obj));
   };
+  const span = (a, b) => (a != null && b != null ? a - b : null);
+  const rel = () => ({
+    upstream_open_ms: span(t.upstream_open, t.client_open),
+    first_audio_in_ms: span(t.first_audio_in, t.client_open),
+    // How long the first audio frame sat in the pending queue before upstream opened.
+    upstream_queue_ms:
+      t.first_audio_in != null && t.upstream_open != null
+        ? Math.max(0, t.upstream_open - t.first_audio_in)
+        : null,
+    first_partial_ms: span(t.first_partial_out, t.first_audio_in),
+    final_ms: span(t.final_out, t.first_audio_in),
+    translation_ms: span(t.translation_out, t.first_audio_in),
+    llm_ms: span(t.translation_out, t.final_out),
+  });
+  const timing = (phase) => ({
+    type: 'relay.timing',
+    phase,
+    session,
+    t: { ...t },
+    rel: rel(),
+    frames: { ...frames },
+    upstream_buffered: upstream.bufferedAmount,
+  });
+  /** Exactly one line per session, whatever ended it. */
+  const logSession = (endedBy) => {
+    if (logged) return;
+    logged = true;
+    console.log(
+      `relay.timing ${JSON.stringify({
+        session,
+        ended_by: endedBy,
+        t,
+        rel: rel(),
+        frames,
+        duration_ms: Date.now() - t.client_open,
+      })}`,
+    );
+  };
+  const dropAudio = (kind, buffered) => {
+    frames[kind]++;
+    const n = frames[kind];
+    if (n === 1 || n % 50 === 0) {
+      console.warn(
+        `relay: ${session} dropped audio (${kind}=${n}, buffered=${buffered} B, limit=${kind === 'dropped_upstream' ? UPSTREAM_BUFFER_LIMIT : PENDING_LIMIT} B)`,
+      );
+    }
+  };
   const dropUpstream = () => {
     if (upstream.readyState === WebSocket.CONNECTING) upstream.terminate();
-    else if (upstream.readyState === WebSocket.OPEN) upstream.close(1000, 'client gone');
+    else if (upstream.readyState === WebSocket.OPEN) {
+      // A backed-up socket would hold the close frame for up to 30 s; cut it instead.
+      if (upstream.bufferedAmount > 0) upstream.terminate();
+      else upstream.close(1000, 'client gone');
+    }
   };
-  const shutdown = (code, reason) => {
+  const shutdown = (code, reason, endedBy) => {
     if (closed) return;
     closed = true;
     dropUpstream();
+    logSession(endedBy || reason);
     if (client.readyState === WebSocket.OPEN) client.close(code, reason);
     else if (client.readyState === WebSocket.CONNECTING) client.terminate();
   };
 
   upstream.on('open', () => {
     upstreamOpen = true;
-    for (const item of pending) upstream.send(item);
+    t.upstream_open = Date.now();
+    // Flush immediately, in order, before anything else can be sent.
+    for (const item of pending) {
+      upstream.send(item);
+      if (typeof item !== 'string') frames.up++;
+    }
     pending.length = 0;
+    pendingBytes = 0;
   });
 
   upstream.on('message', (data, isBinary) => {
@@ -351,11 +430,20 @@ function bridge(client) {
     } catch {
       return;
     }
+    if (ev?.type === 'stt.transcript.partial' && t.first_partial_out == null) {
+      t.first_partial_out = Date.now();
+      send(timing('first_partial'));
+    }
     if (ev?.type === 'stt.transcript.final' && typeof ev.text === 'string' && ev.text.trim()) {
       const sw = ev.text;
+      if (t.final_out == null) t.final_out = Date.now();
       tail = tail.then(async () => {
         try {
-          send({ type: 'translation.final', sw, en: await translate(sw) });
+          const en = await translate(sw);
+          const first = t.translation_out == null;
+          if (first) t.translation_out = Date.now();
+          send({ type: 'translation.final', sw, en });
+          if (first) send(timing('translation'));
         } catch (err) {
           send({ type: 'translation.error', sw, error: String(err.message || err) });
         }
@@ -368,19 +456,40 @@ function bridge(client) {
     closed = true;
     // 1005/1006/1015 cannot be sent on the wire; map anything unusual to 1011.
     const out = code === 1000 ? 1000 : 1011;
-    if (client.readyState === WebSocket.OPEN) client.close(out, `upstream ${code} ${reason}`.slice(0, 120));
+    const why = `upstream ${code} ${reason}`.slice(0, 120);
+    // Mid-stream failure: tell the client what happened before closing (issue #7).
+    if (out !== 1000) send({ type: 'relay.error', error: why });
+    logSession(`upstream close ${code}`);
+    if (client.readyState === WebSocket.OPEN) client.close(out, why);
   });
 
   upstream.on('error', (err) => {
-    send({ type: 'relay.error', error: String(err.message || err) });
-    shutdown(1011, 'upstream error');
+    const why = String(err.message || err);
+    send({ type: 'relay.error', error: `upstream error: ${why}` });
+    shutdown(1011, `upstream error: ${why}`.slice(0, 120), 'upstream error');
   });
 
   client.on('message', (data, isBinary) => {
     if (closed) return;
     if (isBinary) {
-      if (upstreamOpen) upstream.send(data);
-      else pending.push(data);
+      frames.in++;
+      if (t.first_audio_in == null) t.first_audio_in = Date.now();
+      if (upstreamOpen) {
+        const buffered = upstream.bufferedAmount;
+        if (buffered > frames.peak_upstream_buffered) frames.peak_upstream_buffered = buffered;
+        // Slow upstream: drop this frame rather than grow an unbounded queue.
+        if (buffered > UPSTREAM_BUFFER_LIMIT) {
+          dropAudio('dropped_upstream', buffered);
+          return;
+        }
+        frames.up++;
+        upstream.send(data);
+      } else if (pendingBytes + data.length > PENDING_LIMIT) {
+        dropAudio('dropped_pending', pendingBytes);
+      } else {
+        pending.push(data);
+        pendingBytes += data.length;
+      }
       return;
     }
     let msg;
@@ -395,8 +504,8 @@ function bridge(client) {
     else pending.push(frame);
   });
 
-  client.on('close', () => shutdown(1000, 'client closed'));
-  client.on('error', () => shutdown(1011, 'client error'));
+  client.on('close', () => shutdown(1000, 'client closed', 'client closed'));
+  client.on('error', () => shutdown(1011, 'client error', 'client error'));
 }
 
 server.listen(PORT, HOST, () => {

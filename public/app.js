@@ -2,6 +2,8 @@
 // Issue #5: mic capture lives in audio.js (provider-agnostic); this file owns Start/Stop.
 // Issue #6: the socket (mint, open, one 4401 re-mint) lives in socket.js; both the
 // Test clip path and the mic path use the same module instead of a shared raw `ws`.
+// Issue #7: window.__latency measures liveness from the FIRST FRAME SENT, and the
+// diagnostics line shows it so a phone needs no console.
 import { startMic, micErrorMessage } from './audio.js';
 import { connect } from './socket.js';
 
@@ -21,6 +23,61 @@ let micCloseTimer = null;
 let busy = false;
 let finals = 0;
 let lastFinalAt = 0;
+
+// --- latency (issue #7) ------------------------------------------------------
+// Every stamp is taken at the send/receive site, not after an await. `firstFrameAt`
+// is the first audio frame that actually went on the wire (dropped frames do not count).
+function resetLatency() {
+  window.__latency = {
+    firstFrameAt: 0,
+    lastFrameAt: 0,
+    firstPartialAt: 0,
+    finalAt: 0,
+    enAt: 0,
+    framesSent: 0,
+    firstPartialMs: null,
+    finalMs: null,
+    enMs: null,
+    streamEndMs: null,
+    firstPartialBeforeStreamEnd: false,
+    droppedFrames: 0,
+    bufferedAmount: 0,
+    relay: null, // last relay.timing payload (server-side attribution)
+  };
+}
+resetLatency();
+
+function updateLatency() {
+  const L = window.__latency;
+  if (!L) return;
+  L.droppedFrames = socket?.droppedFrames ?? L.droppedFrames;
+  L.bufferedAmount = socket?.bufferedAmount ?? 0;
+  L.firstPartialMs = L.firstPartialAt && L.firstFrameAt ? L.firstPartialAt - L.firstFrameAt : null;
+  L.finalMs = L.finalAt && L.firstFrameAt ? L.finalAt - L.firstFrameAt : null;
+  L.enMs = L.enAt && L.finalAt ? L.enAt - L.finalAt : null;
+  L.streamEndMs = L.lastFrameAt && L.firstFrameAt ? L.lastFrameAt - L.firstFrameAt : null;
+  // True only when the first partial landed while frames were still going out.
+  L.firstPartialBeforeStreamEnd = !!(L.firstPartialAt && L.firstPartialAt < L.lastFrameAt);
+}
+
+/** Called at the send site, only for frames the socket accepted. */
+function noteFrameSent() {
+  const L = window.__latency;
+  const now = Date.now();
+  if (!L.firstFrameAt) L.firstFrameAt = now;
+  L.lastFrameAt = now;
+  L.framesSent++;
+  updateLatency();
+}
+
+function latencyLine() {
+  const L = window.__latency;
+  if (!L || !L.firstFrameAt) return '';
+  const ms = (v) => (v == null ? '…' : `${(v / 1000).toFixed(2)}s`);
+  const live = L.firstPartialBeforeStreamEnd ? 'live' : L.firstPartialAt ? 'AFTER stream end' : 'no partial yet';
+  const drops = L.droppedFrames ? ` · dropped ${L.droppedFrames}` : '';
+  return `first token ${ms(L.firstPartialMs)} (${live}) · sw final ${ms(L.finalMs)} · en ${ms(L.enMs)}${drops}`;
+}
 
 function status(text, isError = false) {
   statusEl.textContent = text;
@@ -76,18 +133,33 @@ function sessionEnded() {
  * close can never overwrite a newer session's status.
  */
 function openRelay() {
+  resetLatency();
   // `let`, not `const`: connect() emits its first 'connecting' synchronously, before
   // the assignment below runs; the stale guard simply ignores that one early status.
   let handle;
   handle = connect({
     onEvent(msg) {
       if (socket !== handle) return;
-      if (msg.type === 'stt.transcript.partial') showPartial(msg.text || '');
-      else if (msg.type === 'translation.final') {
+      const L = window.__latency;
+      if (msg.type === 'stt.transcript.partial') {
+        if (!L.firstPartialAt) L.firstPartialAt = Date.now();
+        updateLatency();
+        showPartial(msg.text || '');
+      } else if (msg.type === 'stt.transcript.final') {
+        if (!L.finalAt) L.finalAt = Date.now();
+        updateLatency();
+      } else if (msg.type === 'translation.final') {
+        if (!L.enAt) L.enAt = Date.now();
+        updateLatency();
         finals++;
         lastFinalAt = Date.now();
         showFinal(msg.sw, msg.en);
-      } else if (msg.type === 'translation.error' || msg.type === 'relay.error') status(msg.error, true);
+      } else if (msg.type === 'relay.timing') {
+        L.relay = msg;
+      } else if (msg.type === 'translation.error' || msg.type === 'relay.error') {
+        status(msg.error, true);
+      }
+      renderDiagnostics();
     },
     onStatus(state, info) {
       if (socket !== handle) return;
@@ -97,6 +169,7 @@ function openRelay() {
       } else if (state === 'closed') {
         status(`socket closed (${info.code}${info.reason ? ' ' + info.reason : ''})`, info.code !== 1000);
         sessionEnded();
+        renderDiagnostics();
       } else if (state === 'error') {
         status(info.message || 'socket error', true);
         if (info.terminal) sessionEnded(); // no 'closed' follows a terminal error
@@ -121,9 +194,11 @@ async function runClip() {
     status(`streaming ${(pcm.length / 32000).toFixed(2)}s of Swahili PCM…`);
     for (let i = 0; i < pcm.length; i += FRAME_BYTES) {
       if (sock.readyState !== WebSocket.OPEN) break;
-      sock.send(pcm.subarray(i, i + FRAME_BYTES));
+      if (sock.send(pcm.subarray(i, i + FRAME_BYTES))) noteFrameSent();
       await sleep(FRAME_MS);
     }
+    updateLatency();
+    renderDiagnostics();
     if (sock.readyState === WebSocket.OPEN) {
       sock.send(JSON.stringify({ type: 'stt.audio.commit' }));
       status('committed — waiting for English…');
@@ -152,20 +227,25 @@ function micStatsLine() {
   return `${s.chunks} chunks · ${s.bytes} B · ${(s.chunks / secs).toFixed(1)}/s · last ${s.lastChunkBytes} B · ${s.contextSampleRate} Hz → 16000 Hz`;
 }
 
+function renderDiagnostics() {
+  const parts = [];
+  if (window.__micStats) parts.push(micStatsLine());
+  const latency = latencyLine();
+  if (latency) parts.push(latency);
+  micStatsEl.textContent = parts.join(' · ');
+}
+
+/** Once per second while the mic runs: refresh the line and echo it to the console. */
 function renderMicStats() {
-  if (!window.__micStats) {
-    micStatsEl.textContent = '';
-    return;
-  }
-  const line = micStatsLine();
-  micStatsEl.textContent = line;
-  console.debug(`mic: ${line}`);
+  renderDiagnostics();
+  if (window.__micStats) console.debug(`mic: ${micStatsLine()}`);
 }
 
 function onMicFrame(frame) {
   // `mic` is nulled synchronously by releaseMic(), so nothing is sent after Stop.
   if (!mic || socket?.readyState !== WebSocket.OPEN) return;
-  socket.send(frame);
+  if (!socket.send(frame)) return; // dropped by backpressure: not on the wire, not counted
+  noteFrameSent();
   const s = window.__micStats;
   s.chunks++;
   s.bytes += frame.byteLength;
@@ -186,6 +266,7 @@ function releaseMic() {
   }
   $('mic').textContent = 'Start mic';
   $('mic').disabled = false;
+  renderDiagnostics();
 }
 
 function stopMic() {

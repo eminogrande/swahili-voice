@@ -9,7 +9,7 @@
 //   (b) RED stale/used token -> exactly one re-mint -> 'open', English still arrives
 //   (c) RED forced double-4401 -> terminal 'error', attempts == 2, no loop within 10 s
 //   (d) Stop mic -> clean close 1000; clip session close -> 1000
-//   (e) service worker v3 controls the page and /socket.js loads from cache OFFLINE
+//   (e) service worker v4 controls the page and /socket.js loads from cache OFFLINE
 //   plus the iOS must-have: source -> worklet -> gain(0) -> destination, gain stays 0.
 //
 // Needs: google-chrome-stable on PATH (override CHROME_BIN), the `ws` dependency, a relay.
@@ -43,8 +43,8 @@ check(
 );
 const swSrc = readFileSync(join(ROOT, 'public/sw.js'), 'utf8');
 check(
-  'offline: sw.js shell list includes /socket.js, cache bumped to v3',
-  swSrc.includes("'/socket.js'") && swSrc.includes('swahili-live-shell-v3'),
+  'offline: sw.js shell list includes /socket.js, cache bumped to v4',
+  swSrc.includes("'/socket.js'") && swSrc.includes('swahili-live-shell-v4'),
   swSrc.match(/const CACHE = '([^']+)'/)?.[1],
 );
 
@@ -396,17 +396,17 @@ try {
   await page.send('Page.reload');
   await waitFor(page, READY, 20_000, 'SW-controlled shell');
 
-  // --- (e, part 1) SW v3 controls the page and caches /socket.js -------------
+  // --- (e, part 1) SW v4 controls the page and caches /socket.js -------------
   const cacheInfo = await evaluate(page, `(async () => ({
     names: await caches.keys(),
-    shell: (await (await caches.open('swahili-live-shell-v3')).keys()).map(r => new URL(r.url).pathname),
+    shell: (await (await caches.open('swahili-live-shell-v4')).keys()).map(r => new URL(r.url).pathname),
     controlled: !!navigator.serviceWorker.controller,
   }))()`);
   check(
-    'SW v3 controls the page, v2 cache deleted, /socket.js precached',
+    'SW v4 controls the page, older caches deleted, /socket.js precached',
     cacheInfo.controlled &&
-      cacheInfo.names.includes('swahili-live-shell-v3') &&
-      !cacheInfo.names.some((n) => /-v[12]$/.test(n)) &&
+      cacheInfo.names.includes('swahili-live-shell-v4') &&
+      !cacheInfo.names.some((n) => /-v[123]$/.test(n)) &&
       cacheInfo.shell.includes('/socket.js'),
     JSON.stringify(cacheInfo.names),
   );
@@ -536,7 +536,7 @@ try {
     connectType: await import('/socket.js').then((m) => typeof m.connect),
   }))()`);
   check(
-    '(e) offline reload: SW v3 serves the shell and /socket.js from cache',
+    '(e) offline reload: SW v4 serves the shell and /socket.js from cache',
     offlineProof.controlled && offlineProof.connectType === 'function',
     JSON.stringify(offlineProof),
   );
