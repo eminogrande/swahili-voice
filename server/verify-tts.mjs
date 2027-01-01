@@ -90,10 +90,12 @@ check(
   'offline: index.html ships the Muted-by-default toggle and the speaking indicator',
   /id="voice"[^>]*>Muted</.test(htmlSrc) && /id="voicestate"[^>]*hidden/.test(htmlSrc),
 );
+// Issue #12: the cache name is read from sw.js, never pinned to a literal here.
+const SW_CACHE = swSrc.match(/const CACHE = '([^']+)'/)?.[1];
 check(
-  'offline: sw.js shell list includes /voiceout.js, cache bumped to v8',
-  swSrc.includes("'/voiceout.js'") && swSrc.includes('swahili-live-shell-v8'),
-  swSrc.match(/const CACHE = '([^']+)'/)?.[1],
+  'offline: sw.js shell list includes /voiceout.js, versioned cache name read from sw.js',
+  swSrc.includes("'/voiceout.js'") && /^swahili-live-shell-v\d+$/.test(SW_CACHE ?? ''),
+  SW_CACHE,
 );
 
 // --- node-side: the relay's /tts really returns valid mp3 -----------------------
@@ -468,19 +470,41 @@ try {
     'echo gate: mic tracks stayed live during playback (capture not stopped)',
     await evaluate(page, `!!window.__micStats && window.__micStats.trackReadyState !== 'ended' && document.getElementById('mic').textContent.trim() === 'Stop mic'`),
   );
-  // Resume after ended + the 300 ms tail.
-  await sleep(TAIL_MS + 700);
-  const wireAfter = wire.length;
-  const resumedStatus = await statusText(page);
+  // Resume proof needs a REAL gate-open gap: with the fake mic looping, the next
+  // sentence can start playing immediately after the first item ends (+300 ms tail),
+  // and frames then legitimately STAY frozen and the status STAYS on "speaking".
+  // A single fixed 1 s sample therefore flaked (found in #12, identical app code
+  // FAIL/PASS across runs). Poll until a gate-open interval shows frames flowing
+  // again AND the status caught up (the status line re-renders on a 1 s tick).
+  await sleep(TAIL_MS + 100); // past the first item's tail before looking for a gap
+  let gapAt = 0;
+  let gapWire = 0;
+  let gapFrames = 0;
+  let gapStatus = '';
+  const gapDeadline = Date.now() + 20_000;
+  while (Date.now() < gapDeadline) {
+    const speakingNow = await evaluate(page, 'window.__voice.speaking');
+    if (!speakingNow) {
+      if (!gapAt) { gapAt = Date.now(); gapWire = wire.length; }
+      gapStatus = await statusText(page);
+      gapFrames = wireBetween(wire, gapAt, Date.now());
+      if (gapFrames > 0 && !/speaking — mic paused/.test(gapStatus)) break;
+    } else {
+      gapAt = 0; // the gate shut again (next item): need a fresh gap
+    }
+    await sleep(200);
+  }
   check(
-    'echo gate: mic wire frames RISE again after playback ends + the 300 ms tail',
-    wireAfter > wireAtPlay && wireBetween(wire, first.endedAt + TAIL_MS + 100, Date.now()) > 0,
-    `${wireAtPlay} at play -> ${wireAfter} after tail; status "${resumedStatus}"`,
+    'echo gate: mic wire frames RISE again once the gate opens after playback + the 300 ms tail',
+    gapAt > 0 && gapFrames > 0 && wire.length > wireAtPlay,
+    gapAt > 0
+      ? `${gapWire} frames at the gap -> +${gapFrames} frames inside it; status "${gapStatus}"`
+      : 'no gate-open gap within 20 s of the first item ending',
   );
   check(
     'echo gate: status leaves "speaking — mic paused" after the tail',
-    !/speaking — mic paused/.test(resumedStatus),
-    `"${resumedStatus}"`,
+    gapAt > 0 && gapFrames > 0 && !/speaking — mic paused/.test(gapStatus),
+    `"${gapStatus}"`,
   );
 
   // --- let several sentences accumulate: sequential, in order, no overlap -------

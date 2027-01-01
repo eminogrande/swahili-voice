@@ -28,7 +28,8 @@ with the trigger that should bring them back.
 - **Stop discards the trailing partial frame** (up to 99 ms) and sends `stt.session.close` without
   `stt.audio.commit` — exact 3200-byte frames were the requirement. Revisit in #8 if the last words
   of an utterance get lost.
-- **Service worker cache is cache-first with a fixed cache name** (currently `swahili-live-shell-v8`)
+- **Service worker cache is cache-first with a fixed cache name** (currently `swahili-live-shell-v9`;
+  since #12 every harness reads the name from `sw.js` by regex, so bumps no longer touch the harnesses)
   — shell changes need `CACHE` bumped in `public/sw.js` or installed clients keep the old shell.
   Revisit when the shell changes often or move to stale-while-revalidate if approved.
 - **`/stt` WebSocket upgrade has no Origin check** — tokens are single-use 60 s and minted only via the
@@ -59,7 +60,7 @@ with the trigger that should bring them back.
 - **Status text re-writes once per second while listening** (chunk rate) even when the text is
   unchanged — `textContent =` replaces the text node each time. Harmless (one node); revisit only if a
   screen reader complains (`#status` has no `aria-live`, by design so far).
-- **An installed PWA keeps the old shell until its next load** — the cache name bump (`v8`) installs
+- **An installed PWA keeps the old shell until its next load** — the cache name bump installs
   and activates on the next navigation, but the already-open page keeps its old `app.js`/`style.css`
   until reloaded. #10 did not add a "new version" prompt (out of scope). Revisit if a user reports a
   stale badge/reconnect button after a deploy.
@@ -74,11 +75,6 @@ with the trigger that should bring them back.
   the browser release the lock with the page still visible; `wakelock.js` only re-requests on
   `visibilitychange` (`public/wakelock.js:88-91`), not on the sentinel's `release` event, to avoid a
   request/release loop. Revisit if a phone on battery saver shows the screen sleeping while listening.
-- **(#9) Harnesses pin the SW cache name literally** — now **seven strings across five harnesses**:
-  `verify-socket.mjs` (3), `verify-captions.mjs` (1), `verify-wakelock.mjs` (1), `verify-reconnect.mjs` (1),
-  `verify-tts.mjs` (1) assert `swahili-live-shell-v8`;
-  the #10 and #11 bumps edited them all. Reading `const CACHE` from `sw.js` with a regex would make them bump-proof.
-  Revisit at the next bump.
 - **(#11) Session end cuts the current TTS item mid-sentence** — `sessionEnded()` calls
   `voiceOut.stop()` (drop queue + cut current) so no stale audio can gate a new session. With Speak on,
   Test clip's last sentence or a Stop mic can be cut mid-word; toggle OFF deliberately lets the current
@@ -99,14 +95,14 @@ with the trigger that should bring them back.
 - **(#10) No automatic reconnect/backoff** — deliberate: the brief says manual tap only. Proposed for a
   later issue: exponential backoff (1 s → 30 s cap) while `navigator.onLine`, stopped on the first user
   action. Needs Emin's go before it is built.
-- **(#10) The Reconnect button's white-on-red label is 3.35:1** — measured at 390 px dark: Reconnect
-  3.35:1 (16 px/600), the existing Start mic button 3.75:1, badge text 5.65:1, status text 5.65:1
-  (`public/style.css:110` uses `--fail` as the button background, the same pattern `--accent` buttons
-  already use). Below WCAG AA 4.5:1 for normal text, but consistent with the #8 button palette; changing
-  it is a design call. Revisit with Emin's go on a button-palette pass.
 - **(#10) `offline` during mic startup flickers back to `connecting`** — `startMicSession()` awaits
   `startMic()` (`public/app.js:696`) with no generation re-check afterwards; if the `offline` handler
   (`app.js:779-781`) enters Error inside that await, the resolved capture still sets `connecting` and
   calls `openRelay()`, whose mint then fails offline and re-enters Error. Self-correcting and never opens
   a second socket, so cosmetic. Proposed fix: re-check the captured generation after the await and abort.
   Revisit if a phone shows the flicker when airplane mode is toggled during Start.
+- **(#12) `index.html` subtitle still says "Issue #2 harness"** and `verify-socket.mjs`'s header comment
+  still says "service worker v5" — stale text only, no behaviour. Revisit with a UI-polish / next harness pass.
+- **(#12) The plain-static-server proof loads the shell only** — `POST /mint` on a static server answers 501,
+  so Test clip/mic need the relay (by design: relative same-origin URLs). A Capacitor wrap needs the
+  relay-origin constant + CORS steps in `docs/CAPACITOR.md`; proposed, not built. Revisit at the wrap.

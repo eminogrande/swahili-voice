@@ -6,7 +6,8 @@
 // v6 (issue #9): adds /wakelock.js and ships the app.js that acquires it per session.
 // v7 (issue #10): ships the error phase + badge + Reconnect (app.js, index.html, style.css).
 // v8 (issue #11): adds /voiceout.js and ships the Mute/Speak toggle + echo-gated app.js.
-const CACHE = 'swahili-live-shell-v8';
+// v9 (issue #12): ships style.css with AA-contrast filled buttons (deeper accent/danger).
+const CACHE = 'swahili-live-shell-v9';
 const SHELL = [
   '/',
   '/index.html',

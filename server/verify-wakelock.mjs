@@ -64,10 +64,12 @@ check(
   /wakeLock\.acquire\(\)/.test(appSrc) && (appSrc.match(/wakeLock\.release\(\)/g) || []).length >= 3,
   `${(appSrc.match(/wakeLock\.acquire\(\)/g) || []).length} acquire, ${(appSrc.match(/wakeLock\.release\(\)/g) || []).length} release sites`,
 );
+// Issue #12: the cache name is read from sw.js, never pinned to a literal here.
+const SW_CACHE = swSrc.match(/const CACHE = '([^']+)'/)?.[1];
 check(
-  'offline: sw.js shell list includes /wakelock.js, cache bumped to v8',
-  swSrc.includes("'/wakelock.js'") && swSrc.includes('swahili-live-shell-v8'),
-  swSrc.match(/const CACHE = '([^']+)'/)?.[1],
+  'offline: sw.js shell list includes /wakelock.js, versioned cache name read from sw.js',
+  swSrc.includes("'/wakelock.js'") && /^swahili-live-shell-v\d+$/.test(SW_CACHE ?? ''),
+  SW_CACHE,
 );
 
 // --- tiny CDP client (same shape as verify-captions.mjs) --------------------------

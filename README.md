@@ -35,10 +35,13 @@ flowchart LR
 - `server/verify-wakelock.mjs` — wake-lock proof harness (issue #9): lock requested once on Start, re-acquired exactly once per hide → show while listening, released on Stop / clip end / Stop-while-hidden, duplicate guards, unsupported-engine no-op; real `visibilitychange` round-trips via a second tab.
 - `server/verify-reconnect.mjs` — network-recovery proof harness (issue #10): error badge + one-tap Reconnect, app-level ping/pong heartbeat, 95 s idle session, rapid Stop→Start / Reconnect one-socket invariant, invisible 4401 re-mint, and the relay heartbeat red runs.
 - `server/verify-tts.mjs` — voice-out proof harness (issue #11): Muted-by-default, real sequential TTS playback (`play`/`ended`, duration > 0, audio/mpeg > 1 KB), the mic echo gate (wire frames frozen during playback, risen after the 300 ms tail), no echo loop, toggle-off drain, forced 429 / network-failure red runs and back-to-back ordering.
+- `server/verify-all.mjs` — **one reviewer command** (`npm run verify`, issue #12): runs all seven harnesses sequentially with rate-window spacing, aggregates pass/fail per harness, exits non-zero on any failure.
 - `server/fake-upstream.mjs` — test-only fixture for the #7/#10 red runs: a scratch copy of the relay pointed at a local fake AllModels socket (slow / stalled / no-pong / counting upstream). Never touches the live service.
 - `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `wakelock.js` screen wake lock, `voiceout.js` TTS queue/playback, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
+- `docs/CAPACITOR.md` — exact later Capacitor wrap steps (issue #12; `webDir: 'public'`, no native project added).
+- `docs/parked.md` — open small findings with revisit triggers.
 - `docs/WORKERS.md` — how workers pick up and run the issue backlog.
 - `docs/screenshots/` — phone-width proof captures from the harnesses.
 - `assets/` — icon.
@@ -101,6 +104,12 @@ Syncs git-tracked files from the current checkout to `/srv/swahili-voice` (prese
 `node_modules`), runs `npm ci --omit=dev` there, restarts `systemctl restart swahili-relay`, and
 smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 
+**Untracked guard (issue #12):** only git-tracked files are synced, so an untracked file under
+`public/` or `server/` would silently be missing live. `./deploy.sh` **refuses (exit 1) with the
+offending `git status --porcelain` lines** when any exist; commit/delete them, or override
+deliberately with `./deploy.sh --allow-untracked` (warns and continues). Red run proven: a temp
+untracked `public/__untracked-guard-test.js` made deploy refuse; removing it made deploy succeed.
+
 ### PWA / install
 
 - `public/manifest.webmanifest` — name/short_name `Swahili Live`, `start_url`/`scope` `/`,
@@ -108,8 +117,9 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 - `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `socket.js`, `audio.js`,
   `style.css`, `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network
   and never intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker`
-  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v8` (bumped in issue #11 for the Mute/Speak toggle +
-  `voiceout.js`; v7 was issue #10, v6 issue #9, v5 issue #8, v4 issue #7, v3 issue #6). An installed client picks the new shell up on its
+  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v9` (bumped in issue #12 for the AA-contrast
+  button backgrounds in `style.css`; v8 was issue #11, v7 #10, v6 #9, v5 #8, v4 #7, v3 #6). Since #12 every harness
+  reads the name from `sw.js` by regex, so a bump never touches the harnesses. An installed client picks the new shell up on its
   next load (the script is re-fetched; the old cache is deleted on activate).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
@@ -461,9 +471,10 @@ MutationObserver and walks the phases for the mic and the clip; a **long session
 stays at 50 lines with the oldest removed for real; a **reader mid-history** red run asserts a new
 final leaves `scrollTop` untouched when the reader is >120 px from the end and follows again inside
 the band; a **cross-contamination** red run asserts the clip diagnostics never print mic counters and
-vice versa (also `Clear` empties the line). Computed styles/contrast are measured at phone width.
-Writes `docs/screenshots/captions-phone.png` (`CAPTIONS_SHOT` to redirect). Safe to run twice
-(`CAPTIONS_SCRATCH` to place scratch on the volume).
+vice versa (also `Clear` empties the line). Computed styles/contrast are measured at phone width,
+including **every interactive button label ≥ 4.5:1 in dark AND light** (issue #12: Test clip, Start mic,
+Reconnect, Muted, Speak). Writes `docs/screenshots/captions-phone.png` (`CAPTIONS_SHOT` to redirect).
+Safe to run twice (`CAPTIONS_SCRATCH` to place scratch on the volume).
 
 Wake lock (issue #9), ~70 s, needs `google-chrome-stable` on PATH:
 
@@ -519,7 +530,7 @@ in the Voice out section above, observing the wire (binary `/stt` frames, receiv
 9. Wake lock — done (#9): Screen Wake Lock on Start (mic + clip), released on Stop/close, re-acquired once per return; no-op where unsupported; phone screen-on test pending.
 10. Network recovery — done (#10): Connecting/Live/Error badge, one-tap Reconnect, app-level heartbeat + upstream keepalive, one-socket generation guard, invisible 4401 re-mint; phone airplane-mode test pending.
 11. Optional voice out — done (#11): Mute/Speak toggle (default Muted), sequential TTS of finalized English, mic frame gate during playback + 300 ms tail (no echo loop); phone speaker/mic acoustics test pending.
-12. App wrapper ready — plain JS modules, static build, Capacitor-ready.
+12. App wrapper ready — done (#12): `public/` is the static build (static-purity proof), AA button contrast both themes, deploy untracked guard, `npm run verify` single runner, bump-proof cache pins, Capacitor wrap documented (no native project added).
 
 ## Secrets
 

@@ -62,10 +62,12 @@ check(
   'offline: style.css has no framework/import, uses a system font stack and a 44 px tap target',
   !/@import|url\(/.test(cssSrc) && /system-ui/.test(cssSrc) && /min-height: 44px/.test(cssSrc),
 );
+// Issue #12: the cache name is read from sw.js, never pinned to a literal here.
+const SW_CACHE = swSrc.match(/const CACHE = '([^']+)'/)?.[1];
 check(
-  'offline: sw.js ships the #8 shell (cache v8 since issue #11)',
-  swSrc.includes('swahili-live-shell-v8'),
-  swSrc.match(/const CACHE = '([^']+)'/)?.[1],
+  'offline: sw.js ships the shell under a versioned cache name (bump-proof: read from sw.js)',
+  /^swahili-live-shell-v\d+$/.test(SW_CACHE ?? ''),
+  SW_CACHE,
 );
 
 // --- fake microphone -----------------------------------------------------------
@@ -326,6 +328,44 @@ const contrastAt = (page) =>
     const bg = getComputedStyle(document.body).backgroundColor;
     return { bg, en: ratio(getComputedStyle(document.querySelector('.line .en')).color, bg), sw: ratio(getComputedStyle(document.querySelector('.line .sw')).color, bg), partial: document.querySelector('.partial') ? ratio(getComputedStyle(document.querySelector('.partial')).color, bg) : null };
   })()`);
+// Issue #12 (must-have): interactive text >= 4.5:1 in BOTH themes at 390 px.
+// Measured on computed styles: foreground vs the button's own background (ghost
+// buttons are transparent, so the body background is the real backdrop).
+const buttonContrast = (page) =>
+  evaluate(page, `(() => {
+    const lum = (c) => { const m = c.match(/\\d+(\\.\\d+)?/g).map(Number); const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(m[0]) + 0.7152 * f(m[1]) + 0.0722 * f(m[2]); };
+    const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)]; return +(((Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)).toFixed(2)); };
+    const bodyBg = getComputedStyle(document.body).backgroundColor;
+    const out = {};
+    const recon = document.getElementById('reconnect');
+    const wasHidden = recon.hidden; recon.hidden = false; // measurable while hidden-only-at-idle
+    const voice = document.getElementById('voice');
+    const wasPressed = voice.getAttribute('aria-pressed');
+    const grab = (name, el) => {
+      const cs = getComputedStyle(el);
+      const bg = /rgba\\(0, 0, 0, 0\\)|transparent/.test(cs.backgroundColor) ? bodyBg : cs.backgroundColor;
+      out[name] = { fg: cs.color, bg, ratio: ratio(cs.color, bg) };
+    };
+    grab('Test clip', document.getElementById('clip'));
+    grab('Start mic', document.getElementById('mic'));
+    grab('Reconnect', recon);
+    grab('Muted', voice);
+    voice.setAttribute('aria-pressed', 'true');
+    grab('Speak', voice);
+    voice.setAttribute('aria-pressed', wasPressed);
+    recon.hidden = wasHidden;
+    return out;
+  })()`);
+const checkButtons = (theme, res) => {
+  console.log(
+    `      buttons ${theme}: ${Object.entries(res).map(([n, r]) => `${n} ${r.ratio}:1`).join(' · ')}`,
+  );
+  check(
+    `readable (issue #12): every interactive button label >= 4.5:1, ${theme} scheme at 390 px`,
+    Object.values(res).every((r) => r.ratio >= 4.5),
+    Object.entries(res).map(([n, r]) => `${n} ${r.ratio}:1`).join(', '),
+  );
+};
 
 // --- run -------------------------------------------------------------------------
 const scratchBase = process.env.CAPTIONS_SCRATCH || tmpdir();
@@ -430,6 +470,11 @@ try {
     light.bg !== dark.bg && parseFloat(light.en) >= 7 && parseFloat(light.sw) >= 4.5,
     `bg ${dark.bg} -> ${light.bg}, en ${light.en}:1, sw ${light.sw}:1`,
   );
+  checkButtons('dark', await buttonContrast(page));
+  await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+  await sleep(200);
+  checkButtons('light', await buttonContrast(page));
+  await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
 
   // --- RED long session: 100 finals through the page's live socket handler -----
   await evaluate(page, `${CAPTIONS}.scrollTop = ${CAPTIONS}.scrollHeight`); // reader at the bottom
