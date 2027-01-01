@@ -479,10 +479,28 @@ try {
     wireAfter > wireAtPlay && wireBetween(wire, first.endedAt + TAIL_MS + 100, Date.now()) > 0,
     `${wireAtPlay} at play -> ${wireAfter} after tail; status "${resumedStatus}"`,
   );
+  // With the fake mic looping, the NEXT sentence can start playing inside the 1 s
+  // sample above; the status then truthfully STAYS on "speaking — mic paused" (the
+  // gate is still shut). Poll a few seconds for a gap where the gate is open AND the
+  // status has caught up (the status line re-renders on a 1 s tick), instead of
+  // depending on one fixed sample. Found in #12: single-sample run flaked FAIL/PASS
+  // on identical app code.
+  let leftSpeaking = false;
+  let gapStatus = resumedStatus;
+  const gapDeadline = Date.now() + 15_000;
+  while (Date.now() < gapDeadline) {
+    const speakingNow = await evaluate(page, 'window.__voice.speaking');
+    gapStatus = await statusText(page);
+    if (!speakingNow && !/speaking — mic paused/.test(gapStatus)) {
+      leftSpeaking = true;
+      break;
+    }
+    await sleep(200);
+  }
   check(
     'echo gate: status leaves "speaking — mic paused" after the tail',
-    !/speaking — mic paused/.test(resumedStatus),
-    `"${resumedStatus}"`,
+    leftSpeaking,
+    `"${gapStatus}"`,
   );
 
   // --- let several sentences accumulate: sequential, in order, no overlap -------

@@ -407,8 +407,8 @@ try {
   check(
     'SW (cache name read from sw.js) controls the page, older caches deleted, /socket.js precached',
     cacheInfo.controlled &&
-      cacheInfo.names.includes(${JSON.stringify(SW_CACHE)}) &&
-      !cacheInfo.names.some((n) => n !== ${JSON.stringify(SW_CACHE)}) &&
+      cacheInfo.names.includes(SW_CACHE) &&
+      !cacheInfo.names.some((n) => n !== SW_CACHE) &&
       cacheInfo.shell.includes('/socket.js'),
     JSON.stringify(cacheInfo.names),
   );
