@@ -81,6 +81,25 @@ API key/account** — we only have the AllModels key today.
 - Latency budget: STT partials are near-real-time; the LLM hop adds ~1 s per finalized sentence. Translate on
   **finalized** sentences (or stable partial chunks) to keep captions readable under ~1 s after each sentence ends.
 
+## Browser-safe auth (token mint) — important nuance
+
+- `POST /v1/realtime/client-secrets` (Bearer master key) returns a **single-use `client_secret` + direct
+  WebSocket `url`** for an untrusted browser/mobile client, `expires_in_seconds` 30–900. Proof: openapi.yaml
+  `/v1/realtime/client-secrets` (line ~8834) and `/v1/realtime` (line ~4352, "Connect with a single-use client_secret").
+- **`/v1/stt` is Bearer-master-key only** — its query params have **no `client_secret`** (verified: parameter list
+  ends at `provider_options`; no client_secret anywhere in the `/v1/stt` section). A minted client_secret does
+  **not** authenticate `/v1/stt`.
+- The client_secret works on **`/v1/realtime`**, whose profile is either `speech_to_speech` or a **`pipeline`**
+  (`RealtimeProfileRequest`, type `pipeline`) requiring **`stt` + `tts` + `upstream`**. `upstream.url` is our own
+  secure WebSocket that receives transcripts and returns response text; AllModels does STT and TTS around it.
+
+**Consequence for issue 2/6/11:** the browser-safe native path is a **Realtime pipeline profile**
+(stt=`soniox/stt-rt-v6`, tts=`soniox/tts-rt-v2`, upstream=our translation server) + `client-secrets` mint.
+The LLM translation hop lives in our `upstream` server. This needs a small always-on WS upstream, not just a
+serverless mint. Alternative: a thin relay holding the master key that proxies `/v1/stt` and does the LLM hop,
+with our own short-lived token. **Decision point for issue 2 — worker verifies the pipeline mint live and proposes;
+Emin approves before building.** Must-have either way: master key never reaches the browser.
+
 ## Reproduce
 
 Scratch probe lived at `/mnt/HC_Volume_107808644/scratch/swahili-probe` (ws + ffmpeg). Test clip generated via
