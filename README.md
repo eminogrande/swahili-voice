@@ -31,11 +31,13 @@ flowchart LR
 - `server/verify.mjs` — proof harness (issues #2/#3/#7; default target is the live relay, `PORT=<n>` for a local one), safe to run repeatedly.
 - `server/verify-mic.mjs` — mic proof harness (issue #5, #7): offline worklet maths + headless Chrome with a fake microphone, latency/liveness, safe to run repeatedly.
 - `server/verify-socket.mjs` — socket proof harness (issue #6): clip/mic auth, 4401 re-mint red runs, zero-gain sink, offline service-worker shell.
+- `server/verify-captions.mjs` — caption UI proof harness (issue #8): truthful status phases, bounded DOM, auto-scroll yields, separated diagnostics, phone-width contrast; writes `docs/screenshots/captions-phone.png`.
 - `server/fake-upstream.mjs` — test-only fixture for the #7 red runs: a scratch copy of the relay pointed at a local fake AllModels socket (slow / stalled upstream). Never touches the live service.
 - `public/` — static harness (`index.html`, `app.js`, `socket.js` relay socket, `audio.js` mic capture, `pcm-worklet.js` resampler, `style.css`), `public/icons/` PWA icons, `public/manifest.webmanifest`, `public/sw.js`, `public/test/sw16.pcm` test clip.
 - `deploy.sh` — deploys the current checkout to `/srv/swahili-voice` and restarts `swahili-relay`.
 - `docs/INVESTIGATION.md` — API probe proof + route decision.
 - `docs/WORKERS.md` — how workers pick up and run the issue backlog.
+- `docs/screenshots/` — phone-width proof captures from the harnesses.
 - `assets/` — icon.
 - App code lands per issue (PWA shell, mic, socket, captions, …). Static build, Capacitor-wrap-ready.
 
@@ -103,8 +105,9 @@ smoke-checks the public URL (`curl` expecting HTTP 200). Safe to run twice.
 - `public/sw.js` — caches the static shell (`/`, `index.html`, `app.js`, `socket.js`, `audio.js`,
   `style.css`, `pcm-worklet.js`, manifest, icons) cache-first. Passes everything else to the network
   and never intercepts `/mint`, `/stt`, `/tts`. Registered from `index.html` when `serviceWorker`
-  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v4` (bumped in issue #7 for the
-  latency-instrumented `app.js` + `socket.js`; v3 was issue #6).
+  exists and `window.isSecureContext`. Cache name is `swahili-live-shell-v5` (bumped in issue #8 for the caption-UI `app.js` +
+  `style.css`; v4 was issue #7, v3 issue #6). An installed client picks the new shell up on its
+  next load (the script is re-fetched; the old cache is deleted on activate).
 - `index.html` — manifest link, favicon links (fixes the old 404), `apple-touch-icon` (180x180), and
   iOS web-app meta tags (`apple-mobile-web-app-capable`, status bar style, title).
 - Proven: manifest + icons served 200 with correct types, SW registers/controls page, Test clip still
@@ -216,17 +219,42 @@ tracks, disconnects the worklet, closes the `AudioContext` and sends `stt.sessio
   while the test clip is streaming, counters at the send site: `window.__micStats = {chunks, bytes,
   lastChunkBytes, badChunks, startedAt, contextSampleRate, trackReadyState}` plus a `console.debug`
   line and an on-page counter (`#micstats`) once per second — readable on a phone with no console.
+  Since #8 the on-page line shows the **active path only** (mic chunks or clip frames, never both)
+  and the rate freezes at Stop; `Clear` on an idle page forgets the counters and the latency.
 
 Proven (see the harness below): wire-level **10.00 frames/s, every frame 3200 B**; the fake Swahili
 mic produces the same English as the direct clip — `How are you? I want to go to the market today to
 buy fruit.`; after Stop the chunk count and the wire frame count are frozen, all tracks are `ended`,
 the `AudioContext` is `closed`, no socket is left open and the status reads
-`socket closed (1000 upstream 1000 client_requested_close)`. Offline, the worklet matches continuous
+`idle — socket closed (1000 upstream 1000 client_requested_close)` (phase `idle`). Offline, the worklet matches continuous
 linear interpolation **bit-exactly (0 LSB)** at 16 / 44.1 / 48 / 96 kHz.
 
 **Unverified (human phone test):** real microphone on GrapheneOS Vanadium and iOS Safari — the
 permission prompt, real Swahili speech, echo behaviour, and whether iOS Safari now actually pulls
 the graph through the zero-gain sink (the chain and gain 0 are machine-verified in Chrome only).
+
+### Caption UI (issue #8)
+
+`public/app.js` + `public/style.css` (plain CSS, system font stack, no framework).
+
+- **Status line** (`#status[data-phase]`) is one truthful phase for both the Test clip and the mic:
+  `idle → connecting → listening → translating → live → idle`. `listening` carries the live chunk
+  rate (`listening — 9.9 chunks/s`) or the clip's streamed frames (`listening — test clip, frame 12/45`);
+  `translating` means a Swahili final is in and its English has not landed; `live — 2 sentences ·
+  last English +0.9 s` follows the counters. The clip path waits for `translation.final` (plus an
+  800 ms quiet window for a second sentence), not on a timer, so nothing stays on
+  "committed — waiting for English…" once the English is on screen (#3 review F1).
+- **Captions**: solid bold English (20 px / 600 / 1.45) over muted Swahili (15 px), partials muted,
+  system font, 44 px buttons, dark default with a light `prefers-color-scheme` variant. Measured
+  contrast at 390 px: English 16.0:1, muted 7.8:1 (dark) / 15.8:1 and 6.1:1 (light).
+- **Bounded DOM**: the last 50 finals are kept; the oldest is removed with a real `remove()`.
+- **Auto-scroll yields**: the list follows the newest line only while the reader is within 120 px of
+  the bottom; scrolled up, `scrollTop` is left alone. Writes are batched one per animation frame.
+- **Diagnostics** (`#micstats`, one compact line): the active path's counters — mic: `76 chunks ·
+  243200 B · 9.9/s · last 3200 B`; clip: `clip 45/45 frames` — plus the #7 latency readout as two
+  tiered spans: `first token 1.30s (live)` (target ≤ 2.5 s) and `English +0.98s` (target ≤ 1.5 s);
+  **warn** above the target, **fail** above 3 s (the harness numbers). A clip run never prints mic
+  counters and a mic run never prints clip frames.
 
 ### Verify (offline + live)
 
@@ -274,10 +302,26 @@ node server/verify-socket.mjs                                                # l
 PUBLIC_URL=http://127.0.0.1:8899 node server/verify-socket.mjs               # local relay
 ```
 
-Offline first: `socket.js` has no DOM references and `sw.js` precaches it as v4. Then headless
+Offline first: `socket.js` has no DOM references and `sw.js` precaches it as v5. Then headless
 Chrome (fake mic) checks clip + mic auth (one mint, one socket, no 4401, close 1000), the
 zero-gain sink chain, the stale-token and double-4401 red runs above, and an offline reload served
 by the service worker. Safe to run twice (`SOCKET_SCRATCH` to place scratch on the volume).
+
+Caption UI (issue #8), ~70 s, needs `google-chrome-stable` on PATH:
+
+```bash
+node server/verify-captions.mjs   # live HTTPS relay (PUBLIC_URL=… for a local one)
+```
+
+Headless Chrome at a 390×844 phone viewport (fake mic) records every `#status` change with a
+MutationObserver and walks the phases for the mic and the clip; a **long session** red run delivers
+100 synthetic `translation.final` events through the page's live socket handler and asserts the DOM
+stays at 50 lines with the oldest removed for real; a **reader mid-history** red run asserts a new
+final leaves `scrollTop` untouched when the reader is >120 px from the end and follows again inside
+the band; a **cross-contamination** red run asserts the clip diagnostics never print mic counters and
+vice versa (also `Clear` empties the line). Computed styles/contrast are measured at phone width.
+Writes `docs/screenshots/captions-phone.png` (`CAPTIONS_SHOT` to redirect). Safe to run twice
+(`CAPTIONS_SCRATCH` to place scratch on the volume).
 
 ## Build checklist (GitHub issues, one at a time)
 
@@ -288,7 +332,7 @@ by the service worker. Safe to run twice (`SOCKET_SCRATCH` to place scratch on t
 5. Mic capture — done (#5): Start/Stop, 16 kHz mono s16le, exact 3200-byte frames; phone mic test pending.
 6. Socket connect — done (#6): `socket.js`, one transparent 4401 re-mint, zero-gain worklet sink; phone test pending.
 7. Stream audio — done (#7): piping proven live; first partial 1.2–1.5 s after the first frame (before the clip ends), final → English 0.6–1.75 s; backpressure + timing instrumentation; phone test pending.
-8. Live caption UI — muted provisional + solid finalized English, auto-scroll, <1 s.
+8. Live caption UI — done (#8): truthful status phases, readable dark/light captions, capped DOM, auto-scroll that yields, separated diagnostics; phone reading test pending.
 9. Wake lock — screen stays lit while listening.
 10. Network recovery — status badge + one-tap reconnect.
 11. Optional voice out — Mute/Speak toggle, TTS, no mic echo loop.
