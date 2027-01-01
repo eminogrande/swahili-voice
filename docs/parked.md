@@ -58,3 +58,18 @@ with the trigger that should bring them back.
   until reloaded. Revisit in #10 (status badge / reconnect) if a "new version" prompt is wanted.
 - **No "jump to latest" affordance** when the reader is scrolled up and auto-scroll has yielded — the
   newest line simply arrives off-screen. Propose for a later UI issue (needs Emin's go).
+- **(#9) Stale-socket close during a rapid Stop → Start can drop the NEW session's wake lock** — `stopMic()`
+  keeps `socket` pointing at the closing handle (`public/app.js:480-486`); a Start pressed right after awaits
+  `startMic()` (`app.js:509`) and, if the old socket's `closed` lands inside that await, the stale guard
+  `if (socket !== handle)` (`app.js:351`) still passes → `sessionEnded()` → `wakeLock.release()` (`app.js:296`)
+  sets `want=false`, so the new session's in-flight request is released as stale and it listens with no lock
+  until the next visibility change. Pre-existing race (also flickers the status to idle mid-connect); not hit
+  in the headless run (fast fake mic). Revisit in #10 (session state machine) or when a phone shows
+  "listening" with `__wakeLock.held === false` after a quick Stop → Start.
+- **(#9) Platform-initiated release while visible is not retried** — Android battery saver / low battery makes
+  the browser release the lock with the page still visible; `wakelock.js` only re-requests on
+  `visibilitychange` (`public/wakelock.js:88-91`), not on the sentinel's `release` event, to avoid a
+  request/release loop. Revisit if a phone on battery saver shows the screen sleeping while listening.
+- **(#9) Two harnesses pin the SW cache name literally** — `verify-socket.mjs` (3 sites) and
+  `verify-captions.mjs` (1 site) assert `swahili-live-shell-v6`; every bump edits four strings (done in #9).
+  Reading `const CACHE` from `sw.js` with a regex would make them bump-proof. Revisit at the next bump.
