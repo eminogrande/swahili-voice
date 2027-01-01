@@ -1,6 +1,9 @@
 // Issue #2 test harness. Talks only to our own relay — no AllModels key here.
 // Issue #5: mic capture lives in audio.js (provider-agnostic); this file owns Start/Stop.
+// Issue #6: the socket (mint, open, one 4401 re-mint) lives in socket.js; both the
+// Test clip path and the mic path use the same module instead of a shared raw `ws`.
 import { startMic, micErrorMessage } from './audio.js';
+import { connect } from './socket.js';
 
 const FRAME_BYTES = 3200; // 100 ms of mono s16le @ 16 kHz
 const FRAME_MS = 100;
@@ -10,7 +13,7 @@ const captions = $('captions');
 const statusEl = $('status');
 const micStatsEl = $('micstats');
 let partialEl = null;
-let ws = null;
+let socket = null; // handle from socket.js for the active session (clip or mic)
 let mic = null; // capture handle from audio.js, non-null only while listening
 let micStarting = false; // guards a second Start while the first is still awaiting
 let micStatsTimer = null;
@@ -58,48 +61,50 @@ function showFinal(sw, en) {
   scrollDown();
 }
 
-async function openRelay() {
-  const minted = await fetch('/mint', { method: 'POST' }).then((r) => {
-    if (!r.ok) throw new Error(`mint HTTP ${r.status}`);
-    return r.json();
+/** Ends the active session's UI state. No socket action (callers own those). */
+function sessionEnded() {
+  clearPartial();
+  busy = false;
+  clearTimeout(micCloseTimer);
+  if (mic) releaseMic(); // socket gone: never leave the mic running against a dead socket
+  $('clip').disabled = false;
+}
+
+/**
+ * Opens a session through socket.js. Resolves once the socket is open.
+ * Events from a handle that is no longer the active one are ignored, so a stale
+ * close can never overwrite a newer session's status.
+ */
+function openRelay() {
+  // `let`, not `const`: connect() emits its first 'connecting' synchronously, before
+  // the assignment below runs; the stale guard simply ignores that one early status.
+  let handle;
+  handle = connect({
+    onEvent(msg) {
+      if (socket !== handle) return;
+      if (msg.type === 'stt.transcript.partial') showPartial(msg.text || '');
+      else if (msg.type === 'translation.final') {
+        finals++;
+        lastFinalAt = Date.now();
+        showFinal(msg.sw, msg.en);
+      } else if (msg.type === 'translation.error' || msg.type === 'relay.error') status(msg.error, true);
+    },
+    onStatus(state, info) {
+      if (socket !== handle) return;
+      if (state === 'connecting' && info.remint) status('reconnecting…');
+      else if (state === 'open') {
+        if (mic) status('listening — speak Swahili'); // also after a transparent re-mint
+      } else if (state === 'closed') {
+        status(`socket closed (${info.code}${info.reason ? ' ' + info.reason : ''})`, info.code !== 1000);
+        sessionEnded();
+      } else if (state === 'error') {
+        status(info.message || 'socket error', true);
+        if (info.terminal) sessionEnded(); // no 'closed' follows a terminal error
+      }
+    },
   });
-  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  const sock = new WebSocket(`${scheme}://${location.host}/stt?token=${encodeURIComponent(minted.token)}`);
-  sock.onmessage = (ev) => {
-    let msg;
-    try {
-      msg = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
-    if (msg.type === 'stt.transcript.partial') showPartial(msg.text || '');
-    else if (msg.type === 'translation.final') {
-      finals++;
-      lastFinalAt = Date.now();
-      showFinal(msg.sw, msg.en);
-    }
-    else if (msg.type === 'translation.error' || msg.type === 'relay.error') status(msg.error, true);
-  };
-  sock.onclose = (ev) => {
-    status(`socket closed (${ev.code}${ev.reason ? ' ' + ev.reason : ''})`, ev.code !== 1000);
-    clearPartial();
-    busy = false;
-    clearTimeout(micCloseTimer);
-    if (mic) releaseMic(); // socket gone: never leave the mic running against a dead socket
-    $('clip').disabled = false;
-  };
-  sock.onerror = () => status('socket error', true);
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      sock.close(); // do not leave a socket that may still open later
-      reject(new Error('socket open timeout'));
-    }, 10_000);
-    sock.onopen = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-  });
-  return sock;
+  socket = handle;
+  return handle.opened;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -112,24 +117,24 @@ async function runClip() {
     status('fetching test clip…');
     const pcm = new Uint8Array(await fetch('/test/sw16.pcm').then((r) => r.arrayBuffer()));
     status('minting token…');
-    ws = await openRelay();
+    const sock = await openRelay();
     status(`streaming ${(pcm.length / 32000).toFixed(2)}s of Swahili PCM…`);
     for (let i = 0; i < pcm.length; i += FRAME_BYTES) {
-      if (ws.readyState !== WebSocket.OPEN) break;
-      ws.send(pcm.subarray(i, i + FRAME_BYTES));
+      if (sock.readyState !== WebSocket.OPEN) break;
+      sock.send(pcm.subarray(i, i + FRAME_BYTES));
       await sleep(FRAME_MS);
     }
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'stt.audio.commit' }));
+    if (sock.readyState === WebSocket.OPEN) {
+      sock.send(JSON.stringify({ type: 'stt.audio.commit' }));
       status('committed — waiting for English…');
       // Close once the English has landed and settled (or after a safety timeout).
       const atCommit = finals;
       const deadline = Date.now() + 20_000;
-      while (ws.readyState === WebSocket.OPEN && Date.now() < deadline) {
+      while (sock.readyState === WebSocket.OPEN && Date.now() < deadline) {
         await sleep(200);
         if (finals > atCommit && Date.now() - lastFinalAt > 800) break;
       }
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'stt.session.close' }));
+      if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ type: 'stt.session.close' }));
     }
   } catch (err) {
     status(String(err.message || err), true);
@@ -159,8 +164,8 @@ function renderMicStats() {
 
 function onMicFrame(frame) {
   // `mic` is nulled synchronously by releaseMic(), so nothing is sent after Stop.
-  if (!mic || ws?.readyState !== WebSocket.OPEN) return;
-  ws.send(frame);
+  if (!mic || socket?.readyState !== WebSocket.OPEN) return;
+  socket.send(frame);
   const s = window.__micStats;
   s.chunks++;
   s.bytes += frame.byteLength;
@@ -184,7 +189,7 @@ function releaseMic() {
 }
 
 function stopMic() {
-  const sock = ws;
+  const sock = socket;
   releaseMic();
   $('clip').disabled = false;
   if (sock?.readyState === WebSocket.OPEN) {
@@ -227,7 +232,7 @@ async function toggleMic() {
       trackReadyState: handle.tracks[0]?.readyState ?? 'none',
     };
     status('minting token…');
-    ws = await openRelay();
+    await openRelay();
     $('mic').textContent = 'Stop mic';
     $('clip').disabled = true;
     status('listening — speak Swahili');
@@ -238,12 +243,10 @@ async function toggleMic() {
     handle?.stop();
     window.__micStats = null;
     renderMicStats();
-    const sock = ws;
+    const sock = socket;
+    // Detach the UI first: this socket's close must not overwrite the error status.
+    socket = null;
     if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
-      // Detach the UI first: this socket's close must not overwrite the error status.
-      sock.onclose = null;
-      sock.onerror = null;
-      sock.onmessage = null;
       sock.close(1000, 'mic start failed');
     }
     $('clip').disabled = false;

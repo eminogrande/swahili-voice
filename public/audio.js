@@ -46,6 +46,7 @@ export async function startMic({ onFrame, workletUrl = '/pcm-worklet.js' } = {})
   let ctx = null;
   let source = null;
   let node = null;
+  let sink = null; // zero-gain node: pulls the worklet graph without audible output
   let stopped = false;
 
   // Synchronous and idempotent: the stopped flag is set first, so a frame already in
@@ -58,6 +59,11 @@ export async function startMic({ onFrame, workletUrl = '/pcm-worklet.js' } = {})
         node.disconnect();
       } catch {}
     }
+    if (sink) {
+      try {
+        sink.disconnect();
+      } catch {}
+    }
     if (source) {
       try {
         source.disconnect();
@@ -66,6 +72,7 @@ export async function startMic({ onFrame, workletUrl = '/pcm-worklet.js' } = {})
     if (stream) for (const track of stream.getTracks()) track.stop();
     if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
     node = null;
+    sink = null;
     source = null;
     ctx = null;
   };
@@ -83,6 +90,13 @@ export async function startMic({ onFrame, workletUrl = '/pcm-worklet.js' } = {})
     };
     source = ctx.createMediaStreamSource(stream);
     source.connect(node);
+    // Issue #6 (iOS/Safari, #16 review F1): Safari only runs a worklet whose output is
+    // pulled by the destination. Route source -> worklet -> gain(0) -> destination so
+    // the graph is pulled on every engine; gain 0 keeps it inaudible.
+    sink = ctx.createGain();
+    sink.gain.value = 0;
+    node.connect(sink);
+    sink.connect(ctx.destination);
     // iOS/Safari can hand back a suspended context; the click that got us here is the gesture.
     if (ctx.state === 'suspended') await ctx.resume();
     const tracks = stream.getAudioTracks();

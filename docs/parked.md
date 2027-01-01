@@ -3,6 +3,13 @@
 Small issues noticed while working, not fixed (must-haves only per `docs/WORKERS.md`). One line each,
 with the trigger that should bring them back.
 
+- **`handle.opened` can resolve for a doomed first attempt** — the relay completes the WebSocket
+  handshake before closing 4401, so a stale-token attempt emits `open` and then retries (proven in
+  the #6 stale red run: `open attempts=1` precedes `connecting attempts=2`). Only the status stream
+  shows the final outcome. Revisit in #10 if `opened` should resolve only on a settled session.
+- **`connect()` emits the first `connecting` synchronously** — before the caller's handle variable is
+  assigned, so `onStatus` must not touch the handle yet (app.js uses `let` + a stale-event guard).
+  Revisit in #10 if statuses should be queued to a microtask instead.
 - **No WebSocket ping/pong heartbeat on the relay bridge** — a dead phone connection is noticed only
   when TCP times out. Revisit in issue #10 (network recovery / reconnect).
 - **Token TTL is a fixed 60 s constant** — no knob. Revisit only if a slow phone cold start ever needs longer.
@@ -15,15 +22,11 @@ with the trigger that should bring them back.
 - **Stop discards the trailing partial frame** (up to 99 ms) and sends `stt.session.close` without
   `stt.audio.commit` — exact 3200-byte frames were the requirement. Revisit in #8 if the last words
   of an utterance get lost.
-- **Worklet output is not connected to `destination`** — Chrome pulls the graph anyway (proven); a
-  silent sink may be needed on Safari. Revisit at the phone test.
-- **One shared `ws` for the clip and mic paths** — mic Start is refused while the clip streams, and a
-  socket close releases the mic. Revisit when #6/#10 own the socket lifecycle.
 - **Mic button stays enabled during a clip run** (clicking it shows "test clip is running") and the
   `#micstats` line is not cleared by **Clear**. Cosmetic; revisit with #8's caption UI.
-- **Service worker cache is cache-first with a fixed cache name** (`swahili-live-shell-v1`) — shell
-  changes need `CACHE` bumped in `public/sw.js` or installed clients keep the old shell. Revisit when
-  the shell changes often or move to stale-while-revalidate if approved.
+- **Service worker cache is cache-first with a fixed cache name** (currently `swahili-live-shell-v3`)
+  — shell changes need `CACHE` bumped in `public/sw.js` or installed clients keep the old shell.
+  Revisit when the shell changes often or move to stale-while-revalidate if approved.
 - **`/stt` WebSocket upgrade has no Origin check** — tokens are single-use 60 s and minted only via the
   guarded `/mint`; a leaked live token could be used cross-origin from a browser. Revisit if tokens
   ever get logged or shared.
