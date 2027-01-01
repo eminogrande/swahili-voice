@@ -1,10 +1,11 @@
 // Swahili Live — minimal shell service worker (issue #4).
 // Caches the static shell only. Never intercepts /mint, /stt or /tts.
-const CACHE = 'swahili-live-shell-v1';
+const CACHE = 'swahili-live-shell-v2';
 const SHELL = [
   '/',
   '/index.html',
   '/app.js',
+  '/audio.js',
   '/style.css',
   '/pcm-worklet.js',
   '/manifest.webmanifest',
