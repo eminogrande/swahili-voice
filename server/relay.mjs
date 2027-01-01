@@ -17,8 +17,18 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const PORT = Number(process.env.PORT || 8787);
-// Loopback only: issue #3 puts this behind an HTTPS host for phones.
+// Loopback only: issue #3 fronts this with Caddy over HTTPS for phones.
 const HOST = '127.0.0.1';
+// Comma-separated Origin allowlist for /mint and /tts. Default keeps local dev working.
+const ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS || `http://localhost:${PORT},http://127.0.0.1:${PORT}`)
+    .split(',')
+    .map((o) => o.trim().replace(/\/$/, ''))
+    .filter(Boolean),
+);
+// Per-IP limit shared by /mint and /tts (in memory, fixed window).
+const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 60);
+const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS || 60_000);
 const KEY_FILE = '/root/.local/share/allmodels-io/api_key';
 const API = 'https://api.allmodels.io';
 const STT_URL =
@@ -79,8 +89,66 @@ function consumeToken(token) {
 const sweeper = setInterval(() => {
   const now = Date.now();
   for (const [id, rec] of tokens) if (now > rec.expires) tokens.delete(id);
+  for (const [ip, rec] of rate) if (now >= rec.reset) rate.delete(ip);
 }, 30_000);
 sweeper.unref();
+
+// --- abuse guard for the unauthenticated endpoints (/mint, /tts) ------------
+/** ip -> { count, reset } fixed-window counter */
+const rate = new Map();
+
+function requestOrigin(req) {
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin) return origin.replace(/\/$/, '');
+  const referer = req.headers.referer;
+  if (typeof referer !== 'string' || !referer) return null;
+  try {
+    return new URL(referer).origin;
+  } catch {
+    return null;
+  }
+}
+
+function clientIp(req) {
+  // Behind the loopback Caddy front, Caddy overwrites X-Forwarded-For with the
+  // real client IP (Caddyfile sets header_up X-Forwarded-For {remote_host}).
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    const parts = xff.split(',');
+    return parts[parts.length - 1].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+/** Returns 0 when allowed, else Retry-After seconds. */
+function rateLimit(req) {
+  const now = Date.now();
+  const ip = clientIp(req);
+  let rec = rate.get(ip);
+  if (!rec || now >= rec.reset) {
+    rec = { count: 0, reset: now + RATE_LIMIT_WINDOW_MS };
+    rate.set(ip, rec);
+  }
+  rec.count++;
+  if (rec.count > RATE_LIMIT_MAX) return Math.max(1, Math.ceil((rec.reset - now) / 1000));
+  return 0;
+}
+
+/** Origin allowlist then per-IP rate limit; writes 403/429 and returns false when blocked. */
+function guarded(req, res) {
+  const origin = requestOrigin(req);
+  if (!origin || !ALLOWED_ORIGINS.has(origin)) {
+    json(res, 403, { error: 'origin not allowed' });
+    return false;
+  }
+  const retry = rateLimit(req);
+  if (retry) {
+    res.setHeader('Retry-After', String(retry));
+    json(res, 429, { error: 'rate limit exceeded' });
+    return false;
+  }
+  return true;
+}
 
 // --- AllModels HTTP hops -----------------------------------------------------
 async function translate(sw) {
@@ -181,9 +249,11 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   try {
     if (req.method === 'POST' && url.pathname === '/mint') {
+      if (!guarded(req, res)) return;
       return json(res, 200, mintToken());
     }
     if (req.method === 'POST' && url.pathname === '/tts') {
+      if (!guarded(req, res)) return;
       let body;
       try {
         body = JSON.parse((await readBody(req)).toString('utf8') || '{}');

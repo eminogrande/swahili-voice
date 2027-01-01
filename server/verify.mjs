@@ -1,7 +1,9 @@
-// Proof harness for issue #2. Safe to run twice: every run mints fresh tokens.
-//   node server/verify.mjs            # uses PORT or 8787
+// Proof harness for issues #2/#3. Safe to run twice: every run mints fresh tokens.
+//   node server/verify.mjs                     # uses PORT or 8787
 //   PORT=8801 node server/verify.mjs
-// Takes ~65 s because the expired-token red run waits out the real 60 s TTL.
+//   PUBLIC_URL=https://swahili.178.105.82.203.sslip.io node server/verify.mjs
+// Takes ~125 s: expired-token red run waits out the 60 s TTL, burst red run waits
+// out the rate-limit window so an immediate second run starts clean.
 // Requires the relay to be running and the master key file to exist (for the offline grep).
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,8 +11,10 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
 const PORT = Number(process.env.PORT || 8787);
-const HTTP = `http://127.0.0.1:${PORT}`;
-const WS = `ws://127.0.0.1:${PORT}`;
+const HTTP = (process.env.PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/$/, '');
+const WS = HTTP.replace(/^http/, 'ws');
+const ORIGIN = new URL(HTTP).origin;
+const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 60);
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const FRAME_BYTES = 3200;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -22,7 +26,7 @@ function check(name, ok, detail) {
 }
 
 async function mint() {
-  const res = await fetch(`${HTTP}/mint`, { method: 'POST' });
+  const res = await fetch(`${HTTP}/mint`, { method: 'POST', headers: { Origin: ORIGIN } });
   if (!res.ok) throw new Error(`mint HTTP ${res.status}`);
   return res.json();
 }
@@ -142,6 +146,49 @@ if (wait > 0) {
 }
 const expired = await outcome(open(expiryRun.token));
 check('RED expired token -> 4401', expired.code === 4401, JSON.stringify(expired));
+
+// --- red run: disallowed / missing origin on /mint and /tts ------------------
+for (const path of ['/mint', '/tts']) {
+  const body = path === '/tts' ? JSON.stringify({ text: 'x' }) : undefined;
+  const bad = await fetch(`${HTTP}${path}`, {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+    body,
+  });
+  check(`RED ${path} disallowed origin -> 403`, bad.status === 403, `HTTP ${bad.status}`);
+  const none = await fetch(`${HTTP}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  });
+  check(`RED ${path} missing origin -> 403`, none.status === 403, `HTTP ${none.status}`);
+}
+
+// --- red run: burst over the per-IP rate limit -> 429 ------------------------
+let burstStatus = 0;
+let burstAt = 0;
+for (let i = 1; i <= RATE_LIMIT_MAX + 2; i++) {
+  const res = await fetch(`${HTTP}/mint`, { method: 'POST', headers: { Origin: ORIGIN } });
+  if (res.status !== 200) {
+    burstStatus = res.status;
+    burstAt = i;
+    break;
+  }
+}
+check(
+  `RED burst /mint over ${RATE_LIMIT_MAX}/window -> 429`,
+  burstStatus === 429 && burstAt === RATE_LIMIT_MAX + 1,
+  `HTTP ${burstStatus} at request ${burstAt}`,
+);
+const ttsLimited = await fetch(`${HTTP}/tts`, {
+  method: 'POST',
+  headers: { Origin: ORIGIN, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ text: 'x' }),
+});
+check('RED /tts over shared per-IP limit -> 429', ttsLimited.status === 429, `HTTP ${ttsLimited.status}`);
+const retryAfter = Number(ttsLimited.headers.get('retry-after') || 1);
+console.log(`      waiting ${retryAfter}s for the rate-limit window to reset…`);
+await sleep(retryAfter * 1000 + 500);
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);
